@@ -10,7 +10,12 @@ yanked = "deny"
 # but never implemented and has since been removed along with the feature
 # flag and its dependency). No ignores needed now; re-add one if a future
 # dependency ever pulls async-std back in.
-ignore = []
+ignore = [
+    # chrono unmaintained (no vulnerability, no fixed release). Direct dep:
+    # timestamps + DateTime<Utc> in the persisted jar/blocklist state.
+    # Remove once migrated to jiff/time with a serde-compatible format.
+    { id = "RUSTSEC-2026-0543", reason = "chrono unmaintained; migration to jiff/time pending (persisted state format)" },
+]
 
 [licenses]
 version = 2
