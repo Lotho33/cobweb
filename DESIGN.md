@@ -151,9 +151,22 @@ Deliberately modest — enough for the managed-challenge tier, no arms race:
 - Launch **headed under Xvfb** — never `--headless` / "new headless", that mode
   is itself a detection signal — with `--disable-blink-features=AutomationControlled`
   and the usual no-first-run / no-default-browser-check flags.
-- Inject `navigator.webdriver = false` and a consistent UA / UA-CH set via
-  `Page.addScriptToEvaluateOnNewDocument` + `Network.setUserAgentOverride` (both
-  work without `Runtime.enable`).
+- Inject `navigator.webdriver = false` (force-clear), a `document.hasFocus()`
+  shim (headless windows never have OS focus) and a completed `window.chrome`
+  via `Page.addScriptToEvaluateOnNewDocument` (works without `Runtime.enable`),
+  and pin a consistent UA **with full UA-CH metadata** (`Google Chrome` brand
+  list, `fullVersionList`, platform/arch/bitness) via
+  `Emulation.setUserAgentOverride` on the page and every auto-attached child
+  target. The GREASE brand (name, version, brand order) is derived from the
+  major version with Chromium's own algorithm — a fixed "Not/A)Brand" is
+  right for only some majors. The headless defaults — a "Chromium" brand list and an empty
+  `fullVersionList` against a "Chrome/…" UA string — are the mismatch bot
+  checks read first.
+- `Emulation.setDeviceMetricsOverride` (1920×1080, dsf 1, matching
+  `--window-size`) so `window.screen` and the viewport don't keep the 800×600
+  headless default, and `--enable-unsafe-swiftshader` so WebGL answers with a
+  real renderer string instead of `null` (`--disable-gpu` made
+  `canvas.getContext('webgl')` fail outright — another tell).
 - Consistent, real-looking `User-Agent` + `Accept-Language` + viewport, pinned per
   jar entry so the solve and the later automated calls are indistinguishable.
 - Everything through the same egress as the eventual automated calls — a challenge
@@ -582,6 +595,57 @@ Compare cobweb's documented ceiling of ~2 GB (two concurrent WebKit engines). Th
 
 Disk: Rust binary ~10–20 MB, Chromium ~180 MB, noVNC ~2 MB, fonts. Image
 ~400–450 MB with `vnc`, ~280 MB without.
+
+### RAM minimisation — what was measured (Dec 2026, live-page bench)
+
+Re-run of the obvious Chromium levers, PSS-sampled against the hardest
+production page shape (player embed in a cross-site OOPIF behind a
+Cloudflare Turnstile challenge). Structural
+measurements on `about:blank` are exact; on-page numbers carry ±80 MB of ad
+noise:
+
+- `--single-process` — saves ~85 MB idle (297 vs 382 MB) but **Turnstile
+  stops clearing** (the ticket step never fires; the manifest request goes
+  out without its token). Rejected.
+- `--disable-site-isolation-trials` / `site-per-process` off — same chain
+  failure (and +170 MB steady from everything piling into one renderer).
+  Cloudflare's challenge appears to key on process isolation being normal.
+  Rejected — and this is why the OOPIF auto-attach machinery in
+  `cdp_engine.rs` is load-bearing, not optional.
+- `--no-zygote` — **+60 MB**: renderers forked without the zygote lose the
+  shared V8 snapshot pages. Rejected.
+- `--in-process-gpu` — one less process, ~3 MB. Not worth the robustness
+  trade (a GPU crash becomes a browser crash). Rejected.
+- `--disable-crash-reporter --no-crashpad --disk-cache-size=1
+  --media-cache-size=1` — neutral-to-tiny, pure hygiene in a container.
+  Adopted.
+- `--enable-unsafe-swiftshader` in place of `--disable-gpu` (stealth: WebGL
+  must answer) — **+7 MB idle, +14 MB with a live WebGL context**, same
+  process count. Accepted as the price of not failing every GL probe.
+- `--js-flags=--max-old-space-size=256` (was 512) — halves the per-renderer
+  worst case; player pages are small JS and a page that needs more than
+  256 MB of heap is exactly the runaway the cap exists to kill. Adopted.
+- Fetch-domain blocking by resource *type* (Image/Font/Stylesheet/Media) on
+  top of the existing URL blocking — blocked literally 2 requests on the
+  bench page; the weight is JS, not assets. Not adopted.
+- `chrome-headless-shell` (Google's UI-less headless binary, same version) —
+  the only big saving found: **104 MB idle / ~400 MB under load** vs 382 /
+  ~610 MB for full Chrome. But Turnstile never clears on it: the challenge
+  loops (`failure_retry`) and no ticket is issued, in every configuration
+  tried — plain, plugins/pdfViewer/mimeTypes spoofed, and full per-frame
+  instrumentation (stealth shim injected into every OOPIF via auto-attach).
+  The `sec-ch-ua` brand leak hypothesis was tested and excluded:
+  `Emulation.setUserAgentOverride` fixes the brands in the shell's OOPIF
+  children exactly like in full Chrome (verified header capture on a
+  cross-site iframe pair). Whatever old-headless internals Cloudflare keys
+  on, it sits deeper than the UA/plugins surface. Rejected for any provider
+  behind a managed challenge — i.e. the pages the browser tier exists for.
+
+Floor: ~380 MB PSS for the browser on `about:blank`, ~500–650 MB under a
+real sniff, ~20 MB cobweb idle. Below that only `--single-process` goes, and
+it breaks the very pages that need a browser. The levers that actually hold
+the ceiling are the ones already in: resource URL blocking, renderer cap,
+heap cap, and the idle reaper.
 
 ---
 

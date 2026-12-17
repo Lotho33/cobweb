@@ -24,12 +24,69 @@ use crate::config::BrowserConfig;
 use crate::fastpath::{looks_like_cloudflare_challenge, StreamKind};
 use crate::jar::{Cookie, StorageState};
 
-// Headless Chromium has no `window.chrome`, which some player scripts read
-// unguarded and throw on; an empty stub lets them run. Nothing else is
-// patched (`navigator.webdriver` already comes from
-// `--disable-blink-features=AutomationControlled`).
+// Stealth preamble evaluated in every new document (main page and, via
+// `adopt_child`, every out-of-process embed frame). It smooths over the
+// tells a player script can read from JS in a headless context:
+//   * `window.chrome` — headless builds may lack it entirely, and some player
+//     scripts read it unguarded and throw; we complete the object instead of
+//     replacing it so real keys (loadTimes/csi/app on branded builds) survive.
+//   * `document.hasFocus()` — headless windows never have OS focus; real
+//     users watching a video do. Stringifies as "[native code]" through a
+//     wrapped `Function.prototype.toString`.
+//   * `navigator.webdriver` — already false from
+//     `--disable-blink-features=AutomationControlled`; force-cleared in case a
+//     context flips it anyway.
+// WebGL and screen size are not patched here: WebGL comes back via
+// `--enable-unsafe-swiftshader` and the screen via the per-context device
+// metrics override, so there is no JS surface left to detect.
 const CHROME_OBJECT_SHIM_JS: &str = r#"
-window.chrome = window.chrome || { runtime: {} };
+(() => {
+  // Patched functions must stringify like built-ins through every route
+  // (`fn.toString()`, `Function.prototype.toString.call(fn)`, and the patched
+  // toString itself), so toString is wrapped once and answers from a WeakMap.
+  // Method shorthand gives them the native shape too: right `name`, no
+  // `prototype`, not constructible.
+  const natives = new WeakMap();
+  try {
+    const toStr = Function.prototype.toString;
+    const wrapped = new Proxy(toStr, {
+      apply: (t, self, args) =>
+        natives.has(self) ? natives.get(self) : Reflect.apply(t, self, args),
+    });
+    natives.set(wrapped, "function toString() { [native code] }");
+    Object.defineProperty(Function.prototype, "toString", {
+      value: wrapped, configurable: true, writable: true,
+    });
+  } catch (e) {}
+  const asNative = (name, fn) => {
+    natives.set(fn, "function " + name + "() { [native code] }");
+    return fn;
+  };
+  try {
+    Object.defineProperty(Document.prototype, "hasFocus", {
+      value: asNative("hasFocus", { hasFocus() { return true; } }.hasFocus),
+      configurable: true, writable: true,
+    });
+  } catch (e) {}
+  try {
+    if (navigator.webdriver) {
+      Object.defineProperty(Navigator.prototype, "webdriver",
+        { get: () => undefined, configurable: true });
+    }
+  } catch (e) {}
+  try {
+    const c = (window.chrome = window.chrome || {});
+    if (!c.runtime) c.runtime = {};
+    if (!c.app) c.app = {
+      isInstalled: false,
+      InstallState: { DISABLED: "disabled", INSTALLED: "installed", NOT_INSTALLED: "not_installed" },
+      RunningState: { CANNOT_RUN: "cannot_run", READY_TO_RUN: "ready_to_run", RUNNING: "running" },
+    };
+    if (typeof c.csi !== "function") c.csi = asNative("csi", { csi() { return {}; } }.csi);
+    if (typeof c.loadTimes !== "function")
+      c.loadTimes = asNative("loadTimes", { loadTimes() { return {}; } }.loadTimes);
+  } catch (e) {}
+})();
 "#;
 
 const BLOCKED_URLS: &[&str] = &[
@@ -131,6 +188,8 @@ struct Launched {
     /// Chromium's own UA with `HeadlessChrome` rewritten to `Chrome` — the
     /// default we pin per context so replayed requests don't shout "bot".
     default_ua: String,
+    /// Full 4-part version (`chromium.full_version`) for UA-CH metadata.
+    full_version: String,
 }
 
 impl CdpEngine {
@@ -186,7 +245,7 @@ impl CdpEngine {
         self.idle_after_secs.store(secs, Ordering::SeqCst);
     }
 
-    async fn launched(&self) -> BrowserResult<(Arc<CdpClient>, String)> {
+    async fn launched(&self) -> BrowserResult<(Arc<CdpClient>, String, String)> {
         let mut g = self.launched.lock().await;
         if let Some(l) = g.as_mut() {
             if !l.chromium.is_alive() {
@@ -202,16 +261,22 @@ impl CdpEngine {
             let chromium = Chromium::launch(&self.cfg, self.max_contexts).await?;
             let client = chromium.client.clone();
             let default_ua = chromium.user_agent.clone();
+            let full_version = chromium.full_version.clone();
             tracing::info!(ua = %default_ua, "Chromium + CDP ready");
             *g = Some(Launched {
                 chromium,
                 client,
                 default_ua,
+                full_version,
             });
             self.start_reaper(); // only clones an Arc — safe to call holding `g`
         }
         let l = g.as_ref().unwrap();
-        Ok((l.client.clone(), l.default_ua.clone()))
+        Ok((
+            l.client.clone(),
+            l.default_ua.clone(),
+            l.full_version.clone(),
+        ))
     }
 
     /// Spawn (once) the task that tears down Chromium after
@@ -290,7 +355,7 @@ impl BrowserEngine for CdpEngine {
 
     async fn acquire(&self, opts: ContextOptions) -> BrowserResult<Box<dyn BrowserContext>> {
         self.touch();
-        let (client, default_ua) = self.launched().await?;
+        let (client, default_ua, full_version) = self.launched().await?;
         let permit = self
             .sem
             .clone()
@@ -391,6 +456,7 @@ impl BrowserEngine for CdpEngine {
             block_trackers: false,
             blocklist: self.blocklist.clone(),
             default_ua,
+            full_version,
             ua: String::new(),
             in_use: self.in_use.clone(),
             last_used: self.last_used.clone(),
@@ -440,6 +506,8 @@ struct CdpContext {
     blocklist: Arc<Blocklist>,
     /// The launch-flag UA (already clean) — the baseline every frame uses.
     default_ua: String,
+    /// Full browser version, for the UA-CH metadata overrides.
+    full_version: String,
     /// A jar-pinned UA that differs from `default_ua`, applied via CDP override
     /// to the page and every auto-attached subframe. Empty = use `default_ua`.
     ua: String,
@@ -498,9 +566,8 @@ impl CdpContext {
         // background task below vets it and calls `Fetch.continueRequest` /
         // `Fetch.failRequest`.
         // Chromium's `--user-agent` / `--accept-lang` launch flags already pin a
-        // clean desktop-Chrome UA on every frame. Only add a CDP override when
-        // the jar pins a *different* UA for this domain (kept in sync with the
-        // later fast-path calls).
+        // clean desktop-Chrome UA on every frame. The jar-pinned UA only
+        // replaces it (via the `Emulation` override below) when it differs.
         self.ua = match &opts.user_agent {
             Some(u) if !u.is_empty() && *u != self.default_ua => u.clone(),
             _ => String::new(),
@@ -516,7 +583,14 @@ impl CdpContext {
                 .block_trackers
                 .then(|| self.blocklist.domain_set())
                 .filter(|s| !s.is_empty()),
-            ua: self.ua.clone(),
+            ua_override: ua_override_params(
+                if self.ua.is_empty() {
+                    &self.default_ua
+                } else {
+                    &self.ua
+                },
+                &self.full_version,
+            ),
             blocked_urls: self.blocked_urls(),
         }));
 
@@ -563,9 +637,34 @@ impl CdpContext {
                 Ok(())
             }
         };
-        let ua_fut = async {
-            if !self.ua.is_empty() {
-                self.apply_ua(self.sid()).await; // best-effort, logs on failure
+        let emulation_fut = async {
+            // Always on (not only for a jar-pinned UA): this is where the UA-CH
+            // client hints get their "Google Chrome" brands + fullVersionList and
+            // the window gets a real 1920×1080 viewport/screen — the headless
+            // defaults (Chromium brand, 800×600 screen) are bot tells.
+            // Best-effort: a failed override must not abort the sniff.
+            let ua_eff = if self.ua.is_empty() {
+                self.default_ua.clone()
+            } else {
+                self.ua.clone()
+            };
+            if let Err(e) = self
+                .call(
+                    "Emulation.setUserAgentOverride",
+                    ua_override_params(&ua_eff, &self.full_version),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "UA override failed");
+            }
+            if let Err(e) = self
+                .call(
+                    "Emulation.setDeviceMetricsOverride",
+                    device_metrics_params(),
+                )
+                .await
+            {
+                tracing::warn!(error = %e, "device metrics override failed");
             }
             Ok::<(), BrowserError>(())
         };
@@ -584,7 +683,7 @@ impl CdpContext {
             }
             Ok::<(), BrowserError>(())
         };
-        tokio::try_join!(script_fut, block_fut, ua_fut, cookie_fut)?;
+        tokio::try_join!(script_fut, block_fut, emulation_fut, cookie_fut)?;
         Ok(())
     }
 
@@ -733,19 +832,11 @@ impl CdpContext {
         }
     }
 
-    /// `Network.setUserAgentOverride` for a session (page or subframe). Only
-    /// called when the jar pins a UA that differs from the launch flag; no
-    /// `acceptLanguage` here — `--accept-lang` handles that without q mangling.
-    async fn apply_ua(&self, sid: Option<&str>) {
-        let _ = self
-            .client
-            .call(
-                "Network.setUserAgentOverride",
-                json!({ "userAgent": self.ua }),
-                sid,
-            )
-            .await;
-    }
+    // `Emulation.setUserAgentOverride` (UA + UA-CH metadata + viewport/screen)
+    // happens in `setup` and `adopt_child` instead — always, so the client
+    // hints and window metrics stop shouting "headless bot". No
+    // `acceptLanguage` override — `--accept-lang` handles that without q
+    // mangling.
 }
 
 #[async_trait]
@@ -1463,8 +1554,9 @@ struct GuardCtx {
     allow_private: bool,
     /// `[blocklist]` domains when the context's `block_trackers` is set.
     trackers: Option<Arc<HashSet<String>>>,
-    /// Jar-pinned UA override (empty = none), re-applied to every child.
-    ua: String,
+    /// UA + UA-CH client-hints metadata for `Emulation.setUserAgentOverride`,
+    /// applied to every child target (same value the page session got).
+    ua_override: Value,
     /// `Network.setBlockedURLs` list (static `BLOCKED_URLS` or empty).
     blocked_urls: Arc<Vec<String>>,
 }
@@ -1632,15 +1724,9 @@ async fn adopt_child(g: &GuardCtx, params: &Value) {
         )
         .await;
     let ua_fut = async {
-        if !g.ua.is_empty() {
-            let _ = c
-                .call(
-                    "Network.setUserAgentOverride",
-                    json!({ "userAgent": g.ua }),
-                    s,
-                )
-                .await;
-        }
+        let _ = c
+            .call("Emulation.setUserAgentOverride", g.ua_override.clone(), s)
+            .await;
     };
     let blocked_fut = async {
         if !g.blocked_urls.is_empty() {
@@ -1807,10 +1893,142 @@ fn cdp_to_cookie(v: &Value) -> Option<Cookie> {
     })
 }
 
+/// `Emulation.setUserAgentOverride` params: UA string plus the `userAgentMetadata`
+/// a branded desktop Chrome of this version would advertise. Without the
+/// metadata the sec-ch-ua / `navigator.userAgentData` surface keeps Chromium's
+/// headless defaults — a "Chromium" brand list and an empty `fullVersionList`
+/// against a "Chrome/…" UA string, which is exactly the mismatch bot checks
+/// look for.
+fn ua_override_params(ua: &str, full_version: &str) -> Value {
+    let major = full_version.split('.').next().unwrap_or(full_version);
+    let (arch, bitness) = match std::env::consts::ARCH {
+        "aarch64" => ("arm", "64"),
+        "arm" => ("arm", "32"),
+        _ => ("x86", "64"),
+    };
+    let (grease, grease_major, order) = grease_brand(major.parse().unwrap_or(0));
+    let list = |gv: String, v: &str| {
+        let mut l = [Value::Null, Value::Null, Value::Null];
+        l[order[0]] = json!({ "brand": grease, "version": gv });
+        l[order[1]] = json!({ "brand": "Chromium", "version": v });
+        l[order[2]] = json!({ "brand": "Google Chrome", "version": v });
+        Value::Array(l.into())
+    };
+    json!({
+        "userAgent": ua,
+        "userAgentMetadata": {
+            "brands": list(grease_major.to_string(), major),
+            "fullVersionList": list(format!("{grease_major}.0.0.0"), full_version),
+            "fullVersion": full_version,
+            "platform": "Linux",
+            "platformVersion": kernel_version(),
+            "architecture": arch,
+            "bitness": bitness,
+            "model": "",
+            "mobile": false,
+            "wow64": false,
+        }
+    })
+}
+
+/// Chromium's GREASE brand for a major version (`GetGreasedUserAgentBrandVersion`
+/// in `components/embedder_support/user_agent_utils.cc`): the fake brand's
+/// name, its version and the position of the three brands all rotate with the
+/// major. A fixed "Not/A)Brand" v8 is only right for some majors, and a
+/// GREASE that disagrees with the version is itself a tell.
+/// Returns (brand, version, [grease, chromium, chrome] indices).
+fn grease_brand(seed: usize) -> (String, &'static str, [usize; 3]) {
+    const CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
+    const VERSIONS: [&str; 3] = ["8", "99", "24"];
+    const ORDERS: [[usize; 3]; 6] = [
+        [0, 1, 2],
+        [0, 2, 1],
+        [1, 0, 2],
+        [1, 2, 0],
+        [2, 0, 1],
+        [2, 1, 0],
+    ];
+    let brand = format!(
+        "Not{}A{}Brand",
+        CHARS[seed % CHARS.len()],
+        CHARS[(seed + 1) % CHARS.len()]
+    );
+    (
+        brand,
+        VERSIONS[seed % VERSIONS.len()],
+        ORDERS[seed % ORDERS.len()],
+    )
+}
+
+/// Kernel version for the `sec-ch-ua-platform-version` hint (real desktop
+/// Chrome exposes it). Falls back to a plausible LTS version if /proc is
+/// unreadable (non-Linux container builds).
+fn kernel_version() -> String {
+    let raw = std::fs::read_to_string("/proc/sys/kernel/osrelease").unwrap_or_default();
+    let v = raw
+        .split(|c: char| !c.is_ascii_digit())
+        .filter(|s| !s.is_empty())
+        .take(3)
+        .collect::<Vec<_>>()
+        .join(".");
+    if v.is_empty() {
+        "6.8.0".to_string()
+    } else {
+        v
+    }
+}
+
+/// `Emulation.setDeviceMetricsOverride` params: the headless default window
+/// (800×600) and a mismatched `window.screen` are bot tells; pin a common
+/// desktop resolution, consistent with the `--window-size` launch flag.
+fn device_metrics_params() -> Value {
+    json!({
+        "width": 1920,
+        "height": 1080,
+        "deviceScaleFactor": 1,
+        "mobile": false,
+        "screenWidth": 1920,
+        "screenHeight": 1080,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::{chromium_proxy_server, fetch_guard_decision, merge_header_lists, FetchDecision};
     use url::Url;
+
+    #[test]
+    fn ua_ch_grease_matches_real_chrome() {
+        // Header values captured from real desktop Chrome 120 and 131.
+        let brands = |major: &str| {
+            let v = super::ua_override_params("UA", &format!("{major}.0.1.2"));
+            v["userAgentMetadata"]["brands"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|b| {
+                    format!(
+                        "{}/{}",
+                        b["brand"].as_str().unwrap(),
+                        b["version"].as_str().unwrap()
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(
+            brands("120"),
+            ["Not_A Brand/8", "Chromium/120", "Google Chrome/120"]
+        );
+        assert_eq!(
+            brands("131"),
+            ["Google Chrome/131", "Chromium/131", "Not_A Brand/24"]
+        );
+        let v = super::ua_override_params("UA", "131.0.1.2");
+        assert_eq!(
+            v["userAgentMetadata"]["fullVersionList"][2]["version"],
+            "24.0.0.0"
+        );
+    }
 
     #[test]
     fn chromium_proxy_server_maps_schemes_and_refuses_credentials() {

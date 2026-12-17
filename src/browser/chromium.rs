@@ -28,6 +28,11 @@ pub struct Chromium {
     _profile: tempdir::TempProfile,
     /// The UA we pinned via `--user-agent` (real Chrome string, no "Headless").
     pub user_agent: String,
+    /// Full browser version ("159.0.8154.107") for the UA-CH metadata each
+    /// context overrides (sec-ch-ua must agree with the UA string: a UA saying
+    /// "Chrome/…" while the client hints say brand "Chromium" with an empty
+    /// fullVersionList is a dead giveaway).
+    pub full_version: String,
 }
 
 impl Chromium {
@@ -75,7 +80,7 @@ impl Chromium {
         // Pin a real desktop-Chrome UA + Accept-Language at the network layer so
         // every frame/worker request is consistent (CDP overrides race with
         // same-origin subframes and mangle Accept-Language q-values).
-        let user_agent = desktop_ua(&bin).await;
+        let (user_agent, full_version) = browser_version_strings(&bin).await;
 
         let mut cmd = Command::new(&bin);
         cmd.kill_on_drop(true)
@@ -94,12 +99,24 @@ impl Chromium {
             .arg("--disable-background-timer-throttling")
             .arg("--disable-hang-monitor")
             .arg("--disable-ipc-flooding-protection")
-            .arg("--disable-gpu") // no real GPU under headless
-            .arg("--disable-software-rasterizer")
+            // No GPU under headless — but keep WebGL alive through SwiftShader:
+            // a canvas/GL probe returning nothing at all is one of the loudest
+            // "headless bot" tells a player script can collect. SwiftShader's
+            // renderer string is shared by plenty of real machines (VMs, old
+            // drivers); a missing context is shared by none.
+            .arg("--enable-unsafe-swiftshader")
             .arg("--block-new-web-contents") // ad popups open in-tab, not new targets
             .arg(format!("--renderer-process-limit={renderer_limit}")) // cap RAM; a sniff needs few
-            .arg("--js-flags=--max-old-space-size=512") // cap a runaway V8 heap per renderer
-            .arg("--disable-features=Translate,OptimizationHints,MediaRouter,BackForwardCache,CalculateNativeWinOcclusion,AcceptCHFrame,InterestCohort")
+            .arg("--js-flags=--max-old-space-size=256") // cap a runaway V8 heap per renderer
+            // Housekeeping: the crash handler is dead weight in a container
+            // (nothing reads its dumps) and a sniff never reuses a cache.
+            // Measured on a Turnstile-protected bench page: no chain impact, one less
+            // process at startup.
+            .arg("--disable-crash-reporter")
+            .arg("--no-crashpad")
+            .arg("--disk-cache-size=1")
+            .arg("--media-cache-size=1")
+            .arg("--disable-features=Translate,OptimizationHints,MediaRouter,BackForwardCache,CalculateNativeWinOcclusion,InterestCohort")
             .arg("--disable-sync")
             .arg("--disable-extensions")
             .arg("--disable-component-update") // no background component downloads
@@ -107,7 +124,10 @@ impl Chromium {
             .arg("--metrics-recording-only")
             .arg("--mute-audio")
             .arg("--hide-scrollbars")
-            .arg("--window-size=1280,720")
+            // A common desktop size; the screen size exposed to JS is aligned
+            // per-context (see cdp_engine's device-metrics step) so the two
+            // never disagree, another classic headless tell.
+            .arg("--window-size=1920,1080")
             .arg("--accept-lang=en-US,en")
             .arg(format!("--user-agent={user_agent}"))
             .arg("--disable-dev-shm-usage") // containers: /dev/shm is often tiny
@@ -180,6 +200,7 @@ impl Chromium {
             client,
             _profile: profile,
             user_agent,
+            full_version,
         })
     }
 
@@ -212,26 +233,28 @@ impl Chromium {
     }
 }
 
-/// `<bin> --version` -> a desktop-Chrome UA string with the real major version
-/// and the machine's architecture (an x86_64 UA from an ARM box disagrees with
-/// `navigator.platform`). Memoised once the probe succeeds: the version can't
-/// change under a running cobweb, but Chromium is relaunched on every cold
-/// start after an idle shutdown and the probe is a full process spawn. A
-/// failed probe falls back to a recent major and is retried next launch.
-async fn desktop_ua(bin: &std::path::Path) -> String {
-    static CACHE: tokio::sync::OnceCell<String> = tokio::sync::OnceCell::const_new();
-    if let Some(ua) = CACHE.get() {
-        return ua.clone();
+/// `<bin> --version` -> (desktop-Chrome UA string, full version). The UA has
+/// the real major version and the machine's architecture (an x86_64 UA from an
+/// ARM box disagrees with `navigator.platform`); the full version feeds the
+/// UA-CH `fullVersionList` override. Memoised once the probe succeeds: the
+/// version can't change under a running cobweb, but Chromium is relaunched on
+/// every cold start after an idle shutdown and the probe is a full process
+/// spawn. A failed probe falls back to a recent version and is retried next
+/// launch.
+async fn browser_version_strings(bin: &std::path::Path) -> (String, String) {
+    static CACHE: tokio::sync::OnceCell<(String, String)> = tokio::sync::OnceCell::const_new();
+    if let Some(pair) = CACHE.get() {
+        return pair.clone();
     }
-    let major = match probe_major(bin).await {
-        Some(m) => {
-            let ua = ua_for(&m);
-            let _ = CACHE.set(ua.clone());
-            return ua;
-        }
-        None => "153".to_string(),
+    // Only a successful probe is memoised — a failed one falls back and is
+    // retried next launch.
+    let Some(full) = probe_full(bin).await else {
+        return (ua_for("153"), "153.0.0.0".to_string());
     };
-    ua_for(&major)
+    let major = full.split('.').next().unwrap_or("153").to_string();
+    let pair = (ua_for(&major), full);
+    let _ = CACHE.set(pair.clone());
+    pair
 }
 
 fn ua_for(major: &str) -> String {
@@ -246,9 +269,10 @@ fn ua_for(major: &str) -> String {
     )
 }
 
-/// The major version from `<bin> --version`, bounded: this runs while the
-/// launch lock is held, so a hung binary would stall every browser request.
-async fn probe_major(bin: &std::path::Path) -> Option<String> {
+/// The full 4-part version from `<bin> --version`, bounded: this runs while
+/// the launch lock is held, so a hung binary would stall every browser
+/// request.
+async fn probe_full(bin: &std::path::Path) -> Option<String> {
     let out = Command::new(bin)
         .arg("--version")
         .stdin(Stdio::null())
@@ -263,8 +287,14 @@ async fn probe_major(bin: &std::path::Path) -> Option<String> {
     String::from_utf8(out.stdout)
         .ok()?
         .split_whitespace()
-        .find_map(|t| t.split('.').next().filter(|n| n.parse::<u32>().is_ok()))
-        .map(str::to_string)
+        .find_map(|t| {
+            let mut parts = t.split('.');
+            if parts.clone().all(|p| p.parse::<u32>().is_ok()) && parts.next().is_some() {
+                Some(t.to_string())
+            } else {
+                None
+            }
+        })
 }
 
 /// Wrap our ends of the pipe pair as a [`CdpClient`] and wait until the
