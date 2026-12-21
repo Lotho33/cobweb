@@ -443,7 +443,13 @@ pub fn registrable_domain(url: &Url) -> Result<String> {
 /// browser entry points, the wait for a free context when all
 /// `max_contexts` are busy (`acquire` has no deadline of its own).
 pub fn request_budget(timeout: Duration) -> Duration {
-    timeout * 2 + Duration::from_secs(15)
+    // Saturating: `pub` in a `[lib]` crate, so the plain `*`/`+` would panic
+    // ("overflow when adding durations") for a caller passing a `Duration`
+    // near `Duration::MAX`. The result still covers `timeout`, so
+    // `tokio::time::timeout` keeps working.
+    timeout
+        .saturating_mul(2)
+        .saturating_add(Duration::from_secs(15))
 }
 
 /// Run `fut` under [`request_budget`]. A cancelled browser context is still
