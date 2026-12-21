@@ -24,10 +24,16 @@ pub async fn get(State(st): State<AppState>) -> Json<SettingsView> {
 /// the two plain-read knobs (`nav_timeout_ms`,
 /// `flaresolverr_session_ttl_secs`) need no such push — every reader already
 /// goes through `RuntimeSettings` live.
+///
+/// The whole apply+push is serialised by `RuntimeSettings::patch_lock`:
+/// `apply` awaits a `sync_all` persist, so two concurrent PATCHes would
+/// otherwise interleave and the last pusher could carry a stale view, leaving
+/// the `Jar` on a TTL that `GET /v1/settings`/`settings.json` no longer have.
 pub async fn patch(
     State(st): State<AppState>,
     Json(req): Json<SettingsPatch>,
 ) -> Result<Json<SettingsView>> {
+    let _patch = st.settings.patch_lock().lock().await;
     let view = st.settings.apply(req).await?;
     st.jar.set_default_ttl_secs(view.jar_default_ttl_secs);
     st.jar.set_fail_streak(view.jar_fail_streak);

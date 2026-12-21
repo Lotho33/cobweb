@@ -172,6 +172,12 @@ pub struct RuntimeSettings {
     jar_fail_streak: AtomicU32,
     flaresolverr_session_ttl_secs: AtomicU64,
     idle_shutdown_secs: AtomicU64,
+    /// Serialises [`RuntimeSettings::apply`] against the caller's push of the
+    /// resulting values into their live owners (`Jar`, `CdpEngine`): `apply`
+    /// awaits a `sync_all` persist, so two concurrent PATCHes otherwise
+    /// interleave and a slow one can push a stale view last, leaving the
+    /// owners on an old value for the life of the process.
+    patch_lock: tokio::sync::Mutex<()>,
 }
 
 impl RuntimeSettings {
@@ -205,7 +211,15 @@ impl RuntimeSettings {
             )),
             // A document written before the clamp existed still loads.
             idle_shutdown_secs: AtomicU64::new(doc.idle_shutdown_secs.min(MAX_IDLE_SHUTDOWN_SECS)),
+            patch_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Held across [`RuntimeSettings::apply`] **and** the push of the
+    /// returned values into `Jar`/`CdpEngine` by `src/api/settings.rs::patch`,
+    /// so two concurrent PATCHes cannot leave those owners on a stale view.
+    pub fn patch_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.patch_lock
     }
 
     pub fn view(&self) -> SettingsView {
