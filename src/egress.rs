@@ -40,7 +40,13 @@ impl Egress {
             return Ok(Self::direct());
         }
         let url = Url::parse(raw)
-            .map_err(|_| CobwebError::BadRequest(format!("proxy_url is not a valid URL: {raw}")))?;
+            // Fixed message: `raw` may carry userinfo, and this string reaches
+            // both the error body and the request log.
+            .map_err(|_| {
+                CobwebError::BadRequest(
+                    "proxy_url is not a valid URL (credentials withheld)".into(),
+                )
+            })?;
         Ok(Self {
             // Surfaces in errors/logs (`EgressUnavailable { name }`) and keys
             // the health cache — credentials stripped, host:port kept distinct.
