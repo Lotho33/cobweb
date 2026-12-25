@@ -432,3 +432,23 @@ async fn sniff_goes_straight_to_the_browser_when_html_cannot_answer() {
         assert!(app.upstream.received_requests().await.unwrap().is_empty());
     }
 }
+
+/// A page type that needed the browser once isn't fetched again before it;
+/// other pages of the same host still get their own attempt.
+#[tokio::test]
+async fn sniff_remembers_which_pages_need_the_browser() {
+    let app = App::spawn(MockEngine::with_sniff(hit("https://cdn.example/b.m3u8"))).await;
+    Mock::given(method("GET"))
+        .respond_with(ResponseTemplate::new(200).set_body_string("<p>player.js</p>"))
+        .mount(&app.upstream)
+        .await;
+    let mut fetched = Vec::new();
+    for page in ["/cast/1", "/cast/2", "/embed/1"] {
+        let url = format!("{}{page}", app.upstream.uri());
+        let req = json!({ "trigger_url": url, "url_pattern": "*.m3u8*" });
+        let (status, body) = app.post("/v1/sniff", req).await;
+        assert_eq!(status, 200, "{body}");
+        fetched.push(app.upstream.received_requests().await.unwrap().len());
+    }
+    assert_eq!(fetched, [1, 1, 2]);
+}

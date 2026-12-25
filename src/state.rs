@@ -3,7 +3,7 @@
 //! All fields are `Arc`, so `AppState` is cheap to `Clone` (axum clones it per
 //! request).
 
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use crate::blocklist::Blocklist;
@@ -15,6 +15,7 @@ use crate::jar::{Jar, SharedJar};
 use crate::metrics::Metrics;
 use crate::pipeline::{BrowserSniffTier, FastPathTier, Tier};
 use crate::settings::RuntimeSettings;
+use crate::util::BoundedMap;
 
 #[derive(Clone)]
 pub struct AppState {
@@ -42,6 +43,9 @@ pub struct AppState {
     /// (see `src/api/settings.rs::patch`); read directly for the two plain
     /// scalar knobs that have no owning struct of their own.
     pub settings: Arc<RuntimeSettings>,
+    /// Page types whose HTML didn't answer a sniff (`pipeline::sniff_key`), and
+    /// when that was last seen.
+    pub static_misses: Arc<Mutex<BoundedMap<String, Instant>>>,
     /// Tier-3b outbound FlareSolverr delegate. `Some` iff `[flaresolverr].endpoint` is set.
     #[cfg(feature = "flaresolverr")]
     pub flaresolverr: Option<Arc<crate::flaresolverr_client::FlaresolverrClient>>,
@@ -103,6 +107,7 @@ impl AppState {
             metrics,
             blocklist,
             settings,
+            static_misses: Arc::new(Mutex::new(BoundedMap::new(1024))),
             #[cfg(feature = "flaresolverr")]
             flaresolverr,
             #[cfg(feature = "ytdlp")]

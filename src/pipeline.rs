@@ -1091,6 +1091,22 @@ pub fn normalize_sniff_pattern(p: &str) -> String {
 /// waiting at its own timeout, so whatever is spent here the browser loses.
 const STATIC_SNIFF_BUDGET: Duration = Duration::from_secs(4);
 
+/// How long a page type that needed the browser goes straight to it. The
+/// attempt costs a real page a few hundred ms (a GET plus its iframes), and
+/// a player that builds its URL in script does so on every page.
+const STATIC_MISS_TTL: Duration = Duration::from_secs(3600);
+
+/// Pages expected to behave alike: same host, same first path segment
+/// (`/cast/…` and `/embed/…` of one site are often different players).
+fn sniff_key(url: &Url) -> String {
+    let first = url.path_segments().and_then(|mut s| s.next());
+    format!(
+        "{}/{}",
+        url.host_str().unwrap_or_default(),
+        first.unwrap_or_default()
+    )
+}
+
 /// Only a pattern naming a manifest can be answered from the page's HTML.
 /// Anything else (a token endpoint, an extensionless playlist) is a request
 /// the page's script builds, so trying would just delay the browser.
@@ -1263,13 +1279,27 @@ async fn browser_sniff_inner(
     };
 
     // Whatever goes wrong here is not an answer: the browser decides.
-    if ctx.interact_js.is_none() && wants_manifest(&url_pattern) {
+    let key = sniff_key(&trigger);
+    let misses = || {
+        state
+            .static_misses
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+    };
+    let known_miss = misses()
+        .get(&key)
+        .is_some_and(|t| t.elapsed() < STATIC_MISS_TTL);
+    if ctx.interact_js.is_none() && wants_manifest(&url_pattern) && !known_miss {
         let started = std::time::Instant::now();
         ctx.timeout = STATIC_SNIFF_BUDGET.min(timeout / 4);
         let outcome = tokio::time::timeout(ctx.timeout, static_sniff(state, &ctx))
             .await
             .unwrap_or(TierOutcome::Escalate(EscalateReason::NotFound));
         state.metrics.tier_outcome(TierLabel::Fastpath, &outcome);
+        // A network error says nothing about the page.
+        if matches!(outcome, TierOutcome::Escalate(_)) {
+            misses().insert(key, std::time::Instant::now());
+        }
         if let TierOutcome::Resolved(stream) = outcome {
             tracing::info!(domain, "sniff: answered without a browser");
             return Ok(SniffResult {

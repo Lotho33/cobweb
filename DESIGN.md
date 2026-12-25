@@ -323,7 +323,7 @@ Existing cobweb contract (mycelium's `browser_client.go` expects these verbatim)
 | `GET /health` | — | `{ready, engine, contexts_in_use, jar_domains}` |
 | `POST /v1/navigate` | `{url, wait_for?, timeout_ms?, proxy_url?, egress?}` | `{html, final_url}` |
 | `POST /v1/eval` | `{url, js, timeout_ms?, proxy_url?, egress?}` | `{result}` |
-| `POST /v1/sniff` | `{trigger_url, url_pattern, timeout_ms?, proxy_url?, egress?, interact_js?, referer?}` | `{intercepted_url, headers}`; a manifest pattern without `interact_js` is first tried over plain HTTP (at most a quarter of the timeout, 4 s max, taken from the browser's share) and answered that way only if the URL found downloads as a non-empty playlist twice; a plain 403/503 of the top document (no Cloudflare markers, no `cf-mitigated: challenge`) fails fast as `upstream` ("not a Cloudflare challenge"), not `needs_manual_solve` |
+| `POST /v1/sniff` | `{trigger_url, url_pattern, timeout_ms?, proxy_url?, egress?, interact_js?, referer?}` | `{intercepted_url, headers}`; a manifest pattern without `interact_js` is first tried over plain HTTP (at most a quarter of the timeout, 4 s max, taken from the browser's share) and answered that way only if the URL found downloads as a non-empty playlist twice; a page type (host + first path segment) where that fails goes straight to the browser for an hour; a plain 403/503 of the top document (no Cloudflare markers, no `cf-mitigated: challenge`) fails fast as `upstream` ("not a Cloudflare challenge"), not `needs_manual_solve` |
 
 (`/v1/session/*` and `/vnc/*` — the tier-4 manual-solve surface — no longer
 exist; see the note at the top of this document.)
