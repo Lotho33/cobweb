@@ -165,8 +165,8 @@ impl StorageState {
     /// path)` are replaced, the rest appended. Used when a fast-path response
     /// carries `Set-Cookie`, or a browser context hands back an updated state.
     /// Expired cookies (an expired `Set-Cookie` is a deletion) are dropped and
-    /// at most [`MAX_COOKIES`] are kept, oldest first out, so a noisy or
-    /// hostile upstream can't grow the jar file without bound.
+    /// at most [`MAX_COOKIES`] are kept, soonest-to-expire first out, so a noisy
+    /// or hostile upstream can't grow the jar file without bound.
     pub fn merge_from(&mut self, incoming: impl IntoIterator<Item = Cookie>) {
         self.merge_at(incoming, chrono::Utc::now().timestamp() as f64);
     }
@@ -184,6 +184,18 @@ impl StorageState {
             }
         }
         self.cookies.retain(|c| c.is_live(now));
+        // Drop the least useful cookies first: the soonest to expire. Plain
+        // insertion order would evict whatever was already on disk, i.e. the
+        // long-lived `cf_clearance` the jar exists to keep, as soon as one
+        // noisy response carries ~`MAX_COOKIES` short-lived cookies. A session
+        // cookie (`expires < 0`) never dies of old age, so it sorts last.
+        self.cookies.sort_by_key(|c| {
+            if c.expires < 0.0 {
+                i64::MAX
+            } else {
+                c.expires as i64
+            }
+        });
         if let Some(excess) = self.cookies.len().checked_sub(MAX_COOKIES) {
             self.cookies.drain(..excess);
         }

@@ -67,15 +67,23 @@ impl JarEntry {
         }
     }
 
-    /// `created + ttl_hint_secs`, with the TTL clamped to [`MAX_TTL_SECS`].
+    /// `last_ok + ttl_hint_secs` (`created` for an entry that never succeeded),
+    /// with the TTL clamped to [`MAX_TTL_SECS`].
+    ///
+    /// Anchoring to `last_ok` and not to `created`: a re-solve refreshes
+    /// `ttl_hint_secs` from the new `cf_clearance` `Max-Age` but keeps the
+    /// `created` of the *first* solve, so `created + ttl` can already be in the
+    /// past — the clearance the tier just obtained would be stale on write and
+    /// every following request would go cookieless into another solve.
     /// `ttl_hint_secs` can come from an upstream `Set-Cookie: Max-Age=…` (or a
     /// jar file written before the clamp existed): an unchecked
     /// `Duration::seconds(huge)` / `DateTime + Duration` panics, which used to
     /// turn one hostile cookie into a persisted 500 on every `GET /v1/jar`.
     fn expiry(&self) -> DateTime<Utc> {
         let secs = clamp_ttl_secs(self.ttl_hint_secs) as i64;
+        let anchor = self.last_ok.unwrap_or(self.created);
         chrono::TimeDelta::try_seconds(secs)
-            .and_then(|d| self.created.checked_add_signed(d))
+            .and_then(|d| anchor.checked_add_signed(d))
             .unwrap_or(DateTime::<Utc>::MAX_UTC)
     }
 }
@@ -97,7 +105,8 @@ pub struct JarSummary {
     pub egress: String,
     pub stale: bool,
     pub created: DateTime<Utc>,
-    /// created + ttl_hint_secs — the dashboard shows a "re-solve by" countdown.
+    /// last_ok (or created) + ttl_hint_secs — the dashboard shows a "re-solve
+    /// by" countdown.
     pub expires_at: DateTime<Utc>,
     pub last_ok: Option<DateTime<Utc>>,
     pub ttl_hint_secs: u64,
@@ -235,7 +244,8 @@ impl Jar {
             })
     }
 
-    /// `now > created + ttl_hint_secs` OR the fail streak has hit the limit.
+    /// `now > last_ok + ttl_hint_secs` (see [`JarEntry::expiry`]) OR the fail
+    /// streak has hit the limit.
     pub fn is_stale(&self, entry: &JarEntry) -> bool {
         Utc::now() >= entry.expiry()
             || entry.fail_streak >= self.fail_streak_limit.load(Ordering::Relaxed)

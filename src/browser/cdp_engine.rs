@@ -256,6 +256,20 @@ impl CdpEngine {
         let mut g = self.launched.lock().await;
         if let Some(l) = g.as_mut() {
             if !l.chromium.is_alive() {
+                // Same guard the idle reaper makes: a browser that only stopped
+                // answering browser-level calls still serves the contexts it
+                // handed out, so SIGKILLing its process group here would kill
+                // renderers that are mid-flight. Refuse new work instead and let
+                // the next call, once `in_use` drains, do the relaunch. A dead
+                // transport is the exception: those contexts are already doomed,
+                // and waiting for them would pin a corpse.
+                let transport_gone = l.chromium.client.is_closed();
+                if self.in_use.load(Ordering::SeqCst) > 0 && !transport_gone {
+                    return Err(BrowserError::Unavailable(
+                        "browser stopped answering; waiting for in-flight contexts to finish"
+                            .into(),
+                    ));
+                }
                 tracing::warn!(
                     "Chromium exited, lost its CDP connection or stopped answering; relaunching"
                 );
@@ -430,8 +444,10 @@ impl BrowserEngine for CdpEngine {
         let mut ctx_guard = DisposeOnDrop(Some((client.clone(), browser_context_id.clone())));
         if let Some(bc) = &browser_context_id {
             // A hostile page must not be able to drop files into the profile.
+            // Best effort: the reply is discarded, so a late one must not count
+            // as a browser stall (see `CdpClient::call_timeout_best_effort`).
             let _ = client
-                .call_timeout(
+                .call_timeout_best_effort(
                     "Browser.setDownloadBehavior",
                     json!({ "behavior": "deny", "browserContextId": bc }),
                     None,
@@ -2033,8 +2049,20 @@ fn device_metrics_params() -> Value {
 
 #[cfg(test)]
 mod tests {
-    use super::{chromium_proxy_server, fetch_guard_decision, merge_header_lists, FetchDecision};
+    use std::sync::atomic::Ordering;
+    use std::time::Duration;
+
+    use serde_json::json;
     use url::Url;
+
+    use crate::browser::engine::BrowserEngine;
+    use crate::config::BlocklistConfig;
+    use crate::egress::Egress;
+
+    use super::{
+        chromium_proxy_server, fetch_guard_decision, merge_header_lists, Blocklist, BrowserConfig,
+        CdpEngine, ContextOptions, FetchDecision,
+    };
 
     #[test]
     fn ua_ch_grease_matches_real_chrome() {
@@ -2206,5 +2234,112 @@ mod tests {
         assert!(merged
             .iter()
             .any(|(k, v)| k == "User-Agent" && v == "chrome"));
+    }
+
+    /// Test double for Chromium: answers the launch handshake — the first frame
+    /// is always `Browser.getVersion`, id 1 — then stays alive reading its fd 3
+    /// without ever replying, i.e. a live-but-wedged browser. It refuses a
+    /// second launch (marker file) so a test that *does* tear it down mid-run
+    /// fails fast instead of waiting out a 30 s `createBrowserContext`.
+    fn fake_browser(dir: &std::path::Path) -> String {
+        use std::os::unix::fs::PermissionsExt;
+        let bin = dir.join("fake-chromium");
+        std::fs::write(
+            &bin,
+            r#"#!/bin/bash
+if [ "$1" = "--version" ]; then echo "Chromium 153.0.0.0"; exit 0; fi
+marker="$(dirname "$0")/launched"
+if [ -e "$marker" ]; then exit 1; fi
+: > "$marker"
+read -r -u 3 -d '' frame || exit 0
+printf '{"id":1,"result":{"version":"153.0.0.0","protocolVersion":"1.3","product":"Chrome"}}\0' >&4
+while read -r -u 3 -d '' _; do :; done
+"#,
+        )
+        .unwrap();
+        let mut perms = std::fs::metadata(&bin).unwrap().permissions();
+        perms.set_mode(0o755);
+        std::fs::set_permissions(&bin, perms).unwrap();
+        bin.display().to_string()
+    }
+
+    fn ctx_opts() -> ContextOptions {
+        ContextOptions {
+            egress: Egress::direct(),
+            seed: None,
+            user_agent: None,
+            accept_language: None,
+            block_resources: true,
+            block_trackers: false,
+        }
+    }
+
+    /// A browser that stopped answering browser-level calls is wedged, but its
+    /// process is alive and still serving the contexts already handed out —
+    /// `launched()` must not SIGKILL that process group out from under them
+    /// (the idle reaper has always made this `in_use` check; `launched()` did
+    /// not).
+    #[tokio::test]
+    async fn wedged_browser_survives_its_in_flight_contexts() {
+        let dir = tempfile::tempdir().unwrap();
+        let cfg = BrowserConfig {
+            chromium_path: fake_browser(dir.path()),
+            no_sandbox: true,
+            ..BrowserConfig::default()
+        };
+        let engine = CdpEngine::new(
+            cfg,
+            1,
+            0, // no idle reaper: `launched()` is the only teardown path here
+            true,
+            std::sync::Arc::new(Blocklist::new(BlocklistConfig::default())),
+        );
+        engine.ensure_ready().await.expect("fake Chromium launches");
+        let client = {
+            let g = engine.launched.lock().await;
+            g.as_ref().unwrap().client.clone()
+        };
+        // What `acquire` records when it hands a context out.
+        engine.in_use.fetch_add(1, Ordering::SeqCst);
+
+        // Three browser-level calls that never answer: wedged, not dead.
+        for _ in 0..3 {
+            let err = client
+                .call_timeout(
+                    "Target.createBrowserContext",
+                    json!({}),
+                    None,
+                    Duration::from_millis(200),
+                )
+                .await
+                .expect_err("a silent peer must time out");
+            assert!(err.to_string().contains("timed out"), "{err}");
+        }
+        assert!(client.is_wedged());
+        assert!(!client.is_closed(), "the double is alive; only wedged");
+
+        // The regression: a live browser killed while a context is in flight.
+        assert!(
+            engine.acquire(ctx_opts()).await.is_err(),
+            "a wedged browser must not be handed out"
+        );
+        assert!(
+            !client.is_closed(),
+            "a live browser was SIGKILLed with a context in flight"
+        );
+
+        // Once the contexts drain, the next call tears it down as before.
+        engine.in_use.fetch_sub(1, Ordering::SeqCst);
+        assert!(engine.ensure_ready().await.is_err()); // the double refuses launch #2
+        for _ in 0..100 {
+            if client.is_closed() {
+                break;
+            }
+            tokio::time::sleep(Duration::from_millis(10)).await;
+        }
+        assert!(
+            client.is_closed(),
+            "the drained browser was never torn down"
+        );
     }
 }

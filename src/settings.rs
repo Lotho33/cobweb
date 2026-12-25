@@ -22,6 +22,7 @@ use hickory_resolver::net::runtime::TokioRuntimeProvider;
 use hickory_resolver::TokioResolver;
 use serde::{Deserialize, Serialize};
 
+use crate::api::dto::clamp_timeout_ms;
 use crate::config::SettingsConfig;
 use crate::error::{CobwebError, Result};
 use crate::jar::clamp_ttl_secs;
@@ -33,6 +34,13 @@ use crate::util::persist_json;
 /// anything first (the concrete motivation: many streaming sites cobweb
 /// resolves are blocked at the DNS level by ISPs).
 const DEFAULT_DNS_SERVERS: &[&str] = &["1.1.1.1", "1.0.0.1"];
+
+/// Ceiling for `idle_shutdown_secs` (`0` stays meaningful: it disables the
+/// Chromium idle reaper, which is what prewarm asks for). Unclamped, one
+/// `PATCH` makes the reaper's `elapsed() < idle_after` test permanently true
+/// and Chromium is never torn down — and `persist_json` would carry the value
+/// across a restart.
+pub const MAX_IDLE_SHUTDOWN_SECS: u64 = 7 * 24 * 3600;
 
 /// The live DNS backend behind [`crate::ssrf::GuardedResolver`].
 pub enum DnsBackend {
@@ -165,6 +173,12 @@ pub struct RuntimeSettings {
     jar_fail_streak: AtomicU32,
     flaresolverr_session_ttl_secs: AtomicU64,
     idle_shutdown_secs: AtomicU64,
+    /// Serialises [`RuntimeSettings::apply`] against the caller's push of the
+    /// resulting values into their live owners (`Jar`, `CdpEngine`): `apply`
+    /// awaits a `sync_all` persist, so two concurrent PATCHes otherwise
+    /// interleave and a slow one can push a stale view last, leaving the
+    /// owners on an old value for the life of the process.
+    patch_lock: tokio::sync::Mutex<()>,
 }
 
 impl RuntimeSettings {
@@ -188,14 +202,25 @@ impl RuntimeSettings {
         Self {
             state_path: cfg.state_path,
             dns: StdRwLock::new(Arc::new(dns)),
-            nav_timeout_ms: AtomicU64::new(doc.nav_timeout_ms),
+            // Clamped like every consumer does (`api::dto::clamp_timeout_ms`), so
+            // `GET /v1/settings` never reports a value no code path applies.
+            nav_timeout_ms: AtomicU64::new(clamp_timeout_ms(doc.nav_timeout_ms)),
             jar_default_ttl_secs: AtomicU64::new(clamp_ttl_secs(doc.jar_default_ttl_secs)),
             jar_fail_streak: AtomicU32::new(doc.jar_fail_streak.max(1)),
             flaresolverr_session_ttl_secs: AtomicU64::new(clamp_ttl_secs(
                 doc.flaresolverr_session_ttl_secs,
             )),
-            idle_shutdown_secs: AtomicU64::new(doc.idle_shutdown_secs),
+            // A document written before the clamp existed still loads.
+            idle_shutdown_secs: AtomicU64::new(doc.idle_shutdown_secs.min(MAX_IDLE_SHUTDOWN_SECS)),
+            patch_lock: tokio::sync::Mutex::new(()),
         }
+    }
+
+    /// Held across [`RuntimeSettings::apply`] **and** the push of the
+    /// returned values into `Jar`/`CdpEngine` by `src/api/settings.rs::patch`,
+    /// so two concurrent PATCHes cannot leave those owners on a stale view.
+    pub fn patch_lock(&self) -> &tokio::sync::Mutex<()> {
+        &self.patch_lock
     }
 
     pub fn view(&self) -> SettingsView {
@@ -227,7 +252,8 @@ impl RuntimeSettings {
             *self.dns.write().unwrap_or_else(|e| e.into_inner()) = Arc::new(dns);
         }
         if let Some(v) = patch.nav_timeout_ms {
-            self.nav_timeout_ms.store(v, Ordering::Relaxed);
+            self.nav_timeout_ms
+                .store(clamp_timeout_ms(v), Ordering::Relaxed);
         }
         // TTLs are clamped (`jar::MAX_TTL_SECS`): an absurd value used to
         // overflow `chrono` in `JarEntry::expiry` and panic every jar read.
@@ -242,8 +268,11 @@ impl RuntimeSettings {
             self.flaresolverr_session_ttl_secs
                 .store(clamp_ttl_secs(v), Ordering::Relaxed);
         }
+        // Same reason as the TTLs: an absurd value has no effect anyone wants
+        // (here: the Chromium reaper never fires again) and is persisted.
         if let Some(v) = patch.idle_shutdown_secs {
-            self.idle_shutdown_secs.store(v, Ordering::Relaxed);
+            self.idle_shutdown_secs
+                .store(v.min(MAX_IDLE_SHUTDOWN_SECS), Ordering::Relaxed);
         }
 
         let view = self.view();
