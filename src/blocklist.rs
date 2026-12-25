@@ -21,7 +21,9 @@
 //! cloning and shipping MBs of JSON on every context/sub-frame, and Chromium
 //! linearly matching every request against 200k+ globs.
 
+use std::collections::hash_map::RandomState;
 use std::collections::HashSet;
+use std::hash::BuildHasher;
 use std::sync::{Arc, RwLock as StdRwLock};
 use std::time::Duration;
 
@@ -70,6 +72,7 @@ pub fn parse_list(text: &str) -> Vec<String> {
             push_domain(&mut out, first);
         }
     }
+    out.shrink_to_fit(); // kept for as long as the source is
     out
 }
 
@@ -88,10 +91,9 @@ fn is_placeholder(domain: &str) -> bool {
     )
 }
 
-/// The two glob patterns `Network.setBlockedURLs` needs to catch a domain
-/// and every subdomain of it, anchored on the scheme/host boundary (more
-/// precise than the existing static list's flat `*domain*` substring globs).
-pub fn domain_to_patterns(domain: &str) -> [String; 2] {
+/// A domain and every subdomain of it as glob patterns, for readable tests.
+#[cfg(test)]
+fn domain_to_patterns(domain: &str) -> [String; 2] {
     [format!("*://{domain}/*"), format!("*://*.{domain}/*")]
 }
 
@@ -162,6 +164,44 @@ struct BlocklistState {
     sources: Vec<BlocklistSource>,
 }
 
+/// The merged list, as 64-bit hashes: real lists run to hundreds of thousands
+/// of domains, and the text is already held once by their [`BlocklistSource`].
+/// Keyed per process, so a list can't be crafted to collide with a real host;
+/// by chance two names out of a million do so about once in 10^7.
+#[derive(Debug, Default)]
+pub struct DomainSet {
+    hasher: RandomState,
+    hashes: HashSet<u64>,
+}
+
+impl DomainSet {
+    fn insert(&mut self, domain: &str) {
+        self.hashes.insert(self.hasher.hash_one(domain));
+    }
+    fn remove(&mut self, domain: &str) {
+        self.hashes.remove(&self.hasher.hash_one(domain));
+    }
+    fn contains(&self, domain: &str) -> bool {
+        self.hashes.contains(&self.hasher.hash_one(domain))
+    }
+    pub fn len(&self) -> usize {
+        self.hashes.len()
+    }
+    pub fn is_empty(&self) -> bool {
+        self.hashes.is_empty()
+    }
+}
+
+impl<S: AsRef<str>> FromIterator<S> for DomainSet {
+    fn from_iter<I: IntoIterator<Item = S>>(iter: I) -> Self {
+        let mut set = Self::default();
+        for d in iter {
+            set.insert(d.as_ref());
+        }
+        set
+    }
+}
+
 /// Runtime-managed blocklist. `state` (sources + master switch) is mutated
 /// through the `add_source`/`set_*`/`remove_source` API below and persisted
 /// to `cfg.state_path` on every change; `domains` is the merged domain-set
@@ -171,7 +211,7 @@ struct BlocklistState {
 pub struct Blocklist {
     cfg: BlocklistConfig,
     state: AsyncMutex<BlocklistState>,
-    domains: StdRwLock<Arc<HashSet<String>>>,
+    domains: StdRwLock<Arc<DomainSet>>,
     /// `[server].allow_private_targets`, for the SSRF check on source URLs.
     allow_private_targets: bool,
 }
@@ -211,7 +251,7 @@ impl Blocklist {
 
     /// Cheap read for `CdpEngine` (one `Arc` clone) — never touches `state`'s
     /// async lock. Match against it with [`host_is_blocked`].
-    pub fn domain_set(&self) -> Arc<HashSet<String>> {
+    pub fn domain_set(&self) -> Arc<DomainSet> {
         self.domains
             .read()
             .unwrap_or_else(|e| e.into_inner())
@@ -224,11 +264,19 @@ impl Blocklist {
     }
 
     /// The merged set expanded to glob patterns (see [`domain_to_patterns`]).
-    /// Diagnostic/test view only — not on any hot path.
-    pub fn snapshot(&self) -> Arc<Vec<String>> {
+    #[cfg(test)]
+    fn snapshot(&self) -> Arc<Vec<String>> {
         let set = self.domain_set();
-        let mut domains: Vec<&String> = set.iter().collect();
+        let state = self.state.try_lock().expect("no concurrent mutation");
+        let mut domains: Vec<&String> = state
+            .sources
+            .iter()
+            .flat_map(|s| &s.domains)
+            .chain(&self.cfg.extra_domains)
+            .filter(|d| set.contains(d))
+            .collect();
         domains.sort();
+        domains.dedup();
         Arc::new(
             domains
                 .into_iter()
@@ -354,10 +402,13 @@ impl Blocklist {
         }
         let mut results = Vec::with_capacity(targets.len());
         for (id, url) in targets {
-            let result = fetch_source(fast, &url, self.allow_private_targets).await;
+            // Parsed right away: the bodies (MBs each) are never all in memory.
+            let result = fetch_source(fast, &url, self.allow_private_targets)
+                .await
+                .map(|body| parse_list(&body));
             match &result {
-                Ok(body) => {
-                    tracing::debug!(source = %url, count = parse_list(body).len(), "blocklist: refreshed source");
+                Ok(domains) => {
+                    tracing::debug!(source = %url, count = domains.len(), "blocklist: refreshed source");
                 }
                 Err(e) => {
                     tracing::warn!(source = %url, error = %e, "blocklist: source refresh failed, keeping previous domains");
@@ -371,8 +422,8 @@ impl Blocklist {
             if let Some(source) = state.sources.iter_mut().find(|s| s.id == id) {
                 source.last_fetch_at = Some(Utc::now());
                 match result {
-                    Ok(body) => {
-                        source.domains = parse_list(&body);
+                    Ok(domains) => {
+                        source.domains = domains;
                         source.last_error = None;
                     }
                     Err(e) => source.last_error = Some(e.to_string()),
@@ -412,7 +463,7 @@ impl Blocklist {
 /// `host` itself or any of its parent domains is in `set` — the same
 /// coverage `domain_to_patterns` gave (a domain plus every subdomain), in
 /// O(labels) hash lookups instead of a linear glob scan.
-pub fn host_is_blocked(set: &HashSet<String>, host: &str) -> bool {
+pub fn host_is_blocked(set: &DomainSet, host: &str) -> bool {
     if set.is_empty() {
         return false;
     }
@@ -436,20 +487,22 @@ pub fn host_is_blocked(set: &HashSet<String>, host: &str) -> bool {
     }
 }
 
-fn compute_domains(state: &BlocklistState, extra: &[String], allow: &[String]) -> HashSet<String> {
+fn compute_domains(state: &BlocklistState, extra: &[String], allow: &[String]) -> DomainSet {
     if !state.enabled {
-        return HashSet::new();
+        return DomainSet::default();
     }
-    let mut domains: HashSet<String> = extra
+    let mut domains: DomainSet = extra
         .iter()
         .map(|d| d.trim().to_ascii_lowercase())
         .filter(|d| !d.is_empty())
         .collect();
     for source in state.sources.iter().filter(|s| s.enabled) {
-        domains.extend(source.domains.iter().cloned());
+        for d in &source.domains {
+            domains.insert(d);
+        }
     }
     for a in allow {
-        domains.remove(a.trim().to_ascii_lowercase().as_str());
+        domains.remove(&a.trim().to_ascii_lowercase());
     }
     domains
 }
@@ -541,12 +594,12 @@ mod tests {
 
     #[test]
     fn host_is_blocked_matches_domain_and_subdomains_only() {
-        let set: HashSet<String> = ["ads.example.com".to_string()].into_iter().collect();
+        let set: DomainSet = ["ads.example.com".to_string()].into_iter().collect();
         assert!(host_is_blocked(&set, "ads.example.com"));
         assert!(host_is_blocked(&set, "x.y.ADS.example.com."));
         assert!(!host_is_blocked(&set, "example.com"));
         assert!(!host_is_blocked(&set, "badads.example.com"));
-        assert!(!host_is_blocked(&HashSet::new(), "ads.example.com"));
+        assert!(!host_is_blocked(&DomainSet::default(), "ads.example.com"));
     }
 
     #[tokio::test]

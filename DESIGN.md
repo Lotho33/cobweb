@@ -85,6 +85,7 @@ resolve(url, egress, mode) ─────────────────�
                 jar cookies attached, sent via egress proxy)             │
     ├─ response contains the stream URL (known XHR / regex on the        │
     │  player HTML) ........................................ RESOLVED (~10 MB)
+    ├─ else: same check on its iframes, 2 levels, max 4 per level, 6 s   │
     ├─ 403 / Cloudflare "Just a moment" / cf challenge HTML .. escalate → 3
     ├─ needs JS to compute the URL ......................... escalate → 3
     └─ mode == "fast" and not resolved .................... FAIL (no browser)
@@ -322,7 +323,7 @@ Existing cobweb contract (mycelium's `browser_client.go` expects these verbatim)
 | `GET /health` | — | `{ready, engine, contexts_in_use, jar_domains}` |
 | `POST /v1/navigate` | `{url, wait_for?, timeout_ms?, proxy_url?, egress?}` | `{html, final_url}` |
 | `POST /v1/eval` | `{url, js, timeout_ms?, proxy_url?, egress?}` | `{result}` |
-| `POST /v1/sniff` | `{trigger_url, url_pattern, timeout_ms?, proxy_url?, egress?, interact_js?, referer?}` | `{intercepted_url, headers}`; a plain 403/503 of the top document (no Cloudflare markers, no `cf-mitigated: challenge`) fails fast as `upstream` ("not a Cloudflare challenge"), not `needs_manual_solve` |
+| `POST /v1/sniff` | `{trigger_url, url_pattern, timeout_ms?, proxy_url?, egress?, interact_js?, referer?}` | `{intercepted_url, headers}`; a manifest pattern without `interact_js` is first tried over plain HTTP (at most a quarter of the timeout, 4 s max, taken from the browser's share) and answered that way only if the URL found downloads as a non-empty playlist twice; a plain 403/503 of the top document (no Cloudflare markers, no `cf-mitigated: challenge`) fails fast as `upstream` ("not a Cloudflare challenge"), not `needs_manual_solve` |
 
 (`/v1/session/*` and `/vnc/*` — the tier-4 manual-solve surface — no longer
 exist; see the note at the top of this document.)
@@ -645,7 +646,13 @@ Floor: ~380 MB PSS for the browser on `about:blank`, ~500–650 MB under a
 real sniff, ~20 MB cobweb idle. Below that only `--single-process` goes, and
 it breaks the very pages that need a browser. The levers that actually hold
 the ceiling are the ones already in: resource URL blocking, renderer cap,
-heap cap, and the idle reaper.
+heap cap, and the idle reaper (`idle_shutdown_secs`, default 60: a relaunch
+measured ~0.3 s on a desktop, against ~380 MB held while idle).
+
+Chromium and a FlareSolverr delegate never run together: `BrowserEngine::pause`
+takes every context permit and stops Chromium for the length of the
+delegation. `cobweb_tier_runs_total{tier,outcome}` on `/metrics` shows how
+often each tier runs and how it ends, for `/v1/resolve` and `/v1/sniff`.
 
 ---
 

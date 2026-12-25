@@ -249,3 +249,186 @@ async fn engine_unavailable_is_a_clean_error() {
     assert_eq!(status, 502, "body: {body}");
     assert_eq!(body["kind"], json!("browser"));
 }
+
+// ─── /v1/sniff answered from the page's HTML ────────────────────────────────
+
+const PLAYLIST: &str = "#EXTM3U\n#EXTINF:4,\nseg.ts\n";
+
+/// `/watch` frames `/player`, whose HTML names `/live/a.m3u8`. Both the page
+/// and the player want a Referer, like a real embed.
+async fn embed_pages(app: &App) -> Value {
+    for (at, referer, html) in [
+        (
+            "/watch",
+            "https://site.example/".to_string(),
+            r#"<iframe src="/player"></iframe>"#,
+        ),
+        (
+            "/player",
+            format!("{}/watch", app.upstream.uri()),
+            r#"<script>x({file:"/live/a.m3u8?t=1"})</script>"#,
+        ),
+    ] {
+        Mock::given(method("GET"))
+            .and(path(at))
+            .and(wiremock::matchers::header("referer", referer.as_str()))
+            .respond_with(ResponseTemplate::new(200).set_body_string(html))
+            .mount(&app.upstream)
+            .await;
+    }
+    json!({
+        "trigger_url": format!("{}/watch", app.upstream.uri()),
+        "url_pattern": "*.m3u8*",
+        "referer": "https://site.example/",
+    })
+}
+
+async fn metrics(app: &App) -> String {
+    let r = app.http.get(format!("{}/metrics", app.base)).send().await;
+    r.unwrap().text().await.unwrap()
+}
+
+#[tokio::test]
+async fn sniff_reads_the_manifest_from_an_iframe_without_a_browser() {
+    let app = App::spawn(MockEngine::with_sniff(SniffScript::NoMatch)).await;
+    let req = embed_pages(&app).await;
+    Mock::given(method("GET"))
+        .and(path("/live/a.m3u8"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(PLAYLIST))
+        .mount(&app.upstream)
+        .await;
+
+    let (status, body) = app.post("/v1/sniff", req).await;
+    assert_eq!(status, 200, "body: {body}");
+    let up = app.upstream.uri();
+    assert_eq!(
+        body["intercepted_url"],
+        json!(format!("{up}/live/a.m3u8?t=1"))
+    );
+    assert_eq!(body["headers"]["referer"], json!(format!("{up}/player")));
+    assert_eq!(app.engine.acquired(), 0);
+    assert_eq!(
+        app.jar_files(),
+        0,
+        "the fast client's UA must not be pinned"
+    );
+
+    // The User-Agent handed back is the one every request really carried.
+    for r in app.upstream.received_requests().await.unwrap() {
+        assert_eq!(
+            body["headers"]["user-agent"],
+            json!(r.headers["user-agent"].to_str().unwrap()),
+            "{}",
+            r.url
+        );
+        assert_eq!(
+            body["headers"]["sec-ch-ua"],
+            json!(r.headers["sec-ch-ua"].to_str().unwrap())
+        );
+    }
+    let m = metrics(&app).await;
+    assert!(m.contains("cobweb_tier_runs_total{tier=\"fastpath\",outcome=\"resolved\"} 1"));
+}
+
+/// Once Chromium has pinned its User-Agent in the jar, plain-HTTP requests must
+/// not carry another version's or platform's client hints next to it.
+#[tokio::test]
+async fn plain_http_requests_name_one_browser_only() {
+    let app = App::spawn(MockEngine::with_sniff(SniffScript::Hit {
+        url: "https://cdn.example/b.m3u8".into(),
+        headers: vec![(
+            "user-agent".into(),
+            "Mozilla/5.0 (X11; Linux x86_64) Chrome/153.0.0.0 Safari/537.36".into(),
+        )],
+    }))
+    .await;
+    let url = app.plain_page().await;
+    let (status, _) = app.post("/v1/resolve", json!({ "url": url })).await;
+    assert_eq!(status, 200);
+    let (status, _) = app.post("/v1/navigate", json!({ "url": url })).await;
+    assert_eq!(status, 200);
+
+    let reqs = app.upstream.received_requests().await.unwrap();
+    let last = &reqs.last().unwrap().headers;
+    assert!(last["user-agent"].to_str().unwrap().contains("Chrome/153"));
+    let brands: Vec<_> = last.get_all("sec-ch-ua").iter().collect();
+    assert_eq!(brands.len(), 1);
+    assert!(brands[0]
+        .to_str()
+        .unwrap()
+        .contains(r#""Chromium";v="153""#));
+    assert_eq!(last["sec-ch-ua-platform"], r#""Linux""#);
+}
+
+/// A URL that is refused, single-use, or not a playlist goes to the browser.
+#[tokio::test]
+async fn sniff_falls_back_to_the_browser_when_the_manifest_does_not_play() {
+    let ok = || ResponseTemplate::new(200).set_body_string(PLAYLIST);
+    for (case, first, then) in [
+        (
+            "refused",
+            ResponseTemplate::new(403),
+            ResponseTemplate::new(403),
+        ),
+        ("single-use", ok(), ResponseTemplate::new(403)),
+        (
+            "not a playlist",
+            ResponseTemplate::new(200).set_body_string("<html>gone</html>"),
+            ok(),
+        ),
+        (
+            "too slow",
+            ok().set_delay(Duration::from_secs(5)),
+            ok().set_delay(Duration::from_secs(5)),
+        ),
+    ] {
+        let app = App::spawn(MockEngine::with_sniff(hit("https://cdn.example/b.m3u8"))).await;
+        let mut req = embed_pages(&app).await;
+        req["timeout_ms"] = json!(4000);
+        Mock::given(path("/live/a.m3u8"))
+            .respond_with(first)
+            .up_to_n_times(1)
+            .mount(&app.upstream)
+            .await;
+        Mock::given(path("/live/a.m3u8"))
+            .respond_with(then)
+            .mount(&app.upstream)
+            .await;
+
+        let started = std::time::Instant::now();
+        let (status, body) = app.post("/v1/sniff", req).await;
+        assert_eq!(status, 200, "{case}: {body}");
+        assert_eq!(
+            body["intercepted_url"],
+            json!("https://cdn.example/b.m3u8"),
+            "{case}"
+        );
+        assert_eq!(app.engine.acquired(), 1, "{case}");
+        assert!(started.elapsed() < Duration::from_secs(3), "{case}");
+        let m = metrics(&app).await;
+        assert!(
+            m.contains("cobweb_tier_runs_total{tier=\"browser\",outcome=\"resolved\"} 1"),
+            "{case}"
+        );
+    }
+}
+
+/// Requests only a page script can build, and pages that need a click, cost
+/// no extra HTTP round trip before the browser.
+#[tokio::test]
+async fn sniff_goes_straight_to_the_browser_when_html_cannot_answer() {
+    for extra in [
+        json!({ "url_pattern": "*playlist-token*" }),
+        json!({ "interact_js": "document.querySelector('button').click()" }),
+    ] {
+        let app = App::spawn(MockEngine::with_sniff(hit("https://cdn.example/b.m3u8"))).await;
+        let mut req = embed_pages(&app).await;
+        for (k, v) in extra.as_object().unwrap() {
+            req[k] = v.clone();
+        }
+        let (status, body) = app.post("/v1/sniff", req).await;
+        assert_eq!(status, 200, "{extra}: {body}");
+        assert_eq!(app.engine.acquired(), 1, "{extra}");
+        assert!(app.upstream.received_requests().await.unwrap().is_empty());
+    }
+}

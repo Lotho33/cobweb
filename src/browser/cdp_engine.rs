@@ -4,7 +4,6 @@
 //! `Target.createBrowserContext` (separate cookie jar) + one page in it.
 //! JS runs in a `Page.createIsolatedWorld` — **`Runtime.enable` is never sent**.
 
-use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::{Duration, Instant};
@@ -245,6 +244,14 @@ impl CdpEngine {
         self.idle_after_secs.store(secs, Ordering::SeqCst);
     }
 
+    async fn permit(&self) -> BrowserResult<OwnedSemaphorePermit> {
+        self.sem
+            .clone()
+            .acquire_owned()
+            .await
+            .map_err(|_| BrowserError::Unavailable("engine is shutting down".into()))
+    }
+
     async fn launched(&self) -> BrowserResult<(Arc<CdpClient>, String, String)> {
         let mut g = self.launched.lock().await;
         if let Some(l) = g.as_mut() {
@@ -350,18 +357,37 @@ impl BrowserEngine for CdpEngine {
     }
 
     async fn ensure_ready(&self) -> BrowserResult<()> {
+        // A cold launch needs a permit, like `acquire`: while the engine is
+        // paused (`pause` holds them all) nothing may start Chromium.
+        let cold = self.launched.lock().await.is_none();
+        let _permit = if cold {
+            Some(self.permit().await?)
+        } else {
+            None
+        };
         self.launched().await.map(|_| ())
     }
 
+    async fn pause(&self, wait: Duration) -> Option<EnginePause> {
+        // The semaphore is fair: new acquires queue behind this one instead
+        // of starving it.
+        let all = u32::try_from(self.max_contexts).ok()?;
+        let permits = tokio::time::timeout(wait, self.sem.clone().acquire_many_owned(all))
+            .await
+            .ok()?
+            .ok()?;
+        self.shutdown().await;
+        Some(EnginePause {
+            _permits: Some(permits),
+        })
+    }
+
     async fn acquire(&self, opts: ContextOptions) -> BrowserResult<Box<dyn BrowserContext>> {
+        // Permit first: a request queued behind a `pause` must not launch
+        // Chromium, nor keep a handle to the instance `pause` tears down.
+        let permit = self.permit().await?;
         self.touch();
         let (client, default_ua, full_version) = self.launched().await?;
-        let permit = self
-            .sem
-            .clone()
-            .acquire_owned()
-            .await
-            .map_err(|_| BrowserError::Unavailable("engine is shutting down".into()))?;
 
         // Per-context proxy: the shared Chromium is launched without one, so a
         // per-request egress (a named profile or a raw proxy_url) is applied
@@ -688,7 +714,15 @@ impl CdpContext {
     }
 
     /// Fresh isolated world + `Runtime.evaluate` — no `Runtime.enable`.
+    /// `timeout` covers both steps: with the page's main thread stuck, each
+    /// one would otherwise wait it out in full.
     async fn iso_eval(&self, expr: &str, timeout: Duration) -> BrowserResult<Value> {
+        tokio::time::timeout(timeout, self.iso_eval_steps(expr, timeout))
+            .await
+            .unwrap_or(Err(BrowserError::Timeout(timeout)))
+    }
+
+    async fn iso_eval_steps(&self, expr: &str, timeout: Duration) -> BrowserResult<Value> {
         let frame_id = self
             .frame_id
             .clone()
@@ -741,10 +775,10 @@ impl CdpContext {
     /// First 64 KiB of the DOM — enough for the Cloudflare markers (title +
     /// early scripts) without serialising a multi-MB document into a CDP reply.
     /// Used only for the challenge check on the sniff give-up path.
-    async fn current_html_head(&self) -> String {
+    async fn current_html_head(&self, timeout: Duration) -> String {
         self.iso_eval(
             "document.documentElement.outerHTML.slice(0, 65536)",
-            Duration::from_secs(5),
+            timeout,
         )
         .await
         .ok()
@@ -971,7 +1005,7 @@ impl BrowserContext for CdpContext {
             {
                 next_interact = Instant::now() + INTERACT_EVERY;
                 if let Some(js) = interact_js {
-                    match self.iso_eval(js, Duration::from_secs(5)).await {
+                    match self.iso_eval(js, remaining.min(PAGE_EVAL_TIMEOUT)).await {
                         Ok(v) => {
                             let truthy = match &v {
                                 Value::Null | Value::Bool(false) => false,
@@ -993,7 +1027,9 @@ impl BrowserContext for CdpContext {
 
             if Instant::now() >= next_probe && !remaining.is_zero() {
                 next_probe = Instant::now() + PROBE_EVERY;
-                let head = self.current_html_head().await;
+                let head = self
+                    .current_html_head(remaining.min(PAGE_EVAL_TIMEOUT))
+                    .await;
                 if cf_mitigated || looks_like_cloudflare_challenge(200, &head, None) {
                     match challenge_since {
                         None => {
@@ -1314,7 +1350,7 @@ impl BrowserContext for CdpContext {
         }
 
         // Nothing matched — challenge or just a dud?
-        let html = self.current_html_head().await;
+        let html = self.current_html_head(Duration::from_secs(1)).await;
         let session_count = self
             .sessions
             .lock()
@@ -1387,6 +1423,9 @@ impl BrowserContext for CdpContext {
 }
 
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Longest a sniff waits on one script in the page (never past its deadline).
+const PAGE_EVAL_TIMEOUT: Duration = Duration::from_secs(5);
 
 /// Disposes a browser context (and so its targets) on drop unless disarmed.
 struct DisposeOnDrop(Option<(Arc<CdpClient>, Option<String>)>);
@@ -1463,7 +1502,7 @@ enum FetchDecision {
 fn fetch_guard_decision(
     url_s: &str,
     allow_private: bool,
-    trackers: Option<&HashSet<String>>,
+    trackers: Option<&crate::blocklist::DomainSet>,
 ) -> FetchDecision {
     let Ok(url) = Url::parse(url_s) else {
         // An unparsable "URL" can't be an SSRF vector via cobweb's own network
@@ -1553,7 +1592,7 @@ struct GuardCtx {
     sessions: Arc<StdMutex<std::collections::HashSet<String>>>,
     allow_private: bool,
     /// `[blocklist]` domains when the context's `block_trackers` is set.
-    trackers: Option<Arc<HashSet<String>>>,
+    trackers: Option<Arc<crate::blocklist::DomainSet>>,
     /// UA + UA-CH client-hints metadata for `Emulation.setUserAgentOverride`,
     /// applied to every child target (same value the page session got).
     ua_override: Value,
@@ -1937,7 +1976,7 @@ fn ua_override_params(ua: &str, full_version: &str) -> Value {
 /// major. A fixed "Not/A)Brand" v8 is only right for some majors, and a
 /// GREASE that disagrees with the version is itself a tell.
 /// Returns (brand, version, [grease, chromium, chrome] indices).
-fn grease_brand(seed: usize) -> (String, &'static str, [usize; 3]) {
+pub(crate) fn grease_brand(seed: usize) -> (String, &'static str, [usize; 3]) {
     const CHARS: [char; 11] = [' ', '(', ':', '-', '.', '/', ')', ';', '=', '?', '_'];
     const VERSIONS: [&str; 3] = ["8", "99", "24"];
     const ORDERS: [[usize; 3]; 6] = [
@@ -2099,7 +2138,7 @@ mod tests {
 
     #[test]
     fn fetch_guard_blocks_blocklisted_trackers_before_any_dns() {
-        let set: super::HashSet<String> = ["ads.example.com".to_string()].into_iter().collect();
+        let set: crate::blocklist::DomainSet = ["ads.example.com"].into_iter().collect();
         assert!(matches!(
             fetch_guard_decision("https://x.ads.example.com/p.js", false, Some(&set)),
             FetchDecision::Block(_)

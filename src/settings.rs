@@ -124,8 +124,9 @@ fn default_fail_streak() -> u32 {
 fn default_fs_session_ttl_secs() -> u64 {
     1800
 }
+/// Idle Chromium holds ~380 MB; relaunching it costs well under a second.
 fn default_idle_shutdown_secs() -> u64 {
-    900
+    60
 }
 
 /// `GET /v1/settings` response, and the body of `PATCH /v1/settings`'s
@@ -301,7 +302,7 @@ mod tests {
         assert_eq!(s.jar_default_ttl_secs(), 2700);
         assert_eq!(s.jar_fail_streak(), 3);
         assert_eq!(s.flaresolverr_session_ttl_secs(), 1800);
-        assert_eq!(s.idle_shutdown_secs(), 900);
+        assert_eq!(s.idle_shutdown_secs(), 60);
     }
 
     #[tokio::test]
@@ -381,7 +382,7 @@ mod tests {
             });
             s.apply(SettingsPatch {
                 jar_fail_streak: Some(7),
-                idle_shutdown_secs: Some(60),
+                idle_shutdown_secs: Some(120),
                 ..Default::default()
             })
             .await
@@ -389,6 +390,6 @@ mod tests {
         }
         let reloaded = RuntimeSettings::new(SettingsConfig { state_path });
         assert_eq!(reloaded.jar_fail_streak(), 7);
-        assert_eq!(reloaded.idle_shutdown_secs(), 60);
+        assert_eq!(reloaded.idle_shutdown_secs(), 120);
     }
 }

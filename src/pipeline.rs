@@ -15,12 +15,15 @@ use globset::{Glob, GlobSet, GlobSetBuilder};
 use serde::{Deserialize, Serialize};
 use url::Url;
 
+use crate::blocklist::Blocklist;
 use crate::browser::{BrowserEngine, BrowserError, ContextOptions, SniffHit};
 use crate::error::{CobwebError, Result};
 use crate::fastpath::{
-    looks_like_cloudflare_challenge, sniff_stream_url, ttl_hint_from, FetchRequest, StreamKind,
+    iframe_urls, looks_like_cloudflare_challenge, sniff_stream_url, ttl_hint_from, FetchRequest,
+    FetchResponse, StreamHit, StreamKind,
 };
 use crate::jar::{Cookie, JarEntry, StorageState};
+use crate::metrics::{Metrics, TierLabel};
 use crate::state::AppState;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
@@ -140,7 +143,7 @@ pub struct ResolveCtx<'a> {
     pub jar: Option<&'a JarEntry>,
     /// Optional JS to run after load during a browser sniff (`/v1/sniff` only).
     pub interact_js: Option<&'a str>,
-    /// Optional Referer for the browser navigation (`/v1/sniff` only).
+    /// Optional Referer for the page load (`/v1/sniff` only).
     pub referer: Option<&'a str>,
 }
 
@@ -154,14 +157,174 @@ pub trait Tier: Send + Sync {
 // Tier 2 — fast path
 // ─────────────────────────────────────────────────────────────────────────────
 
+/// Bounds on following iframes over plain HTTP: levels below the page, frames
+/// fetched per level, and total time (it runs before a browser sniff that
+/// needs its own share of the request budget).
+const IFRAME_DEPTH: usize = 2;
+const IFRAMES_PER_LEVEL: usize = 4;
+const IFRAME_BUDGET: Duration = Duration::from_secs(6);
+
 pub struct FastPathTier {
     client: Arc<dyn crate::fastpath::FastClient>,
+    /// `[server].allow_private_targets`, for the SSRF check on iframe URLs.
+    allow_private_targets: bool,
+    blocklist: Arc<Blocklist>,
+    metrics: Arc<Metrics>,
 }
 
 impl FastPathTier {
-    pub fn new(client: Arc<dyn crate::fastpath::FastClient>) -> Self {
-        Self { client }
+    pub fn new(
+        client: Arc<dyn crate::fastpath::FastClient>,
+        allow_private_targets: bool,
+        blocklist: Arc<Blocklist>,
+        metrics: Arc<Metrics>,
+    ) -> Self {
+        Self {
+            client,
+            allow_private_targets,
+            blocklist,
+            metrics,
+        }
     }
+
+    /// Iframes of `page` worth a GET. The URLs come from the page, so each one
+    /// passes the same SSRF entry check as a caller's URL (names are vetted
+    /// again by the client's resolver, redirects by its redirect policy).
+    fn frames_of(&self, ctx: &ResolveCtx<'_>, page: &FetchResponse) -> Vec<Url> {
+        iframe_urls(&page.body, &page.final_url, IFRAMES_PER_LEVEL * 4)
+            .into_iter()
+            .filter(|u| crate::ssrf::guard_url(u, self.allow_private_targets).is_ok())
+            .filter(|u| {
+                !(ctx.block_trackers && self.blocklist.is_blocked(u.host_str().unwrap_or_default()))
+            })
+            .take(IFRAMES_PER_LEVEL)
+            .collect()
+    }
+
+    async fn fetch_frame(
+        &self,
+        ctx: &ResolveCtx<'_>,
+        state: &StorageState,
+        parent: &Url,
+        url: &Url,
+    ) -> Result<FetchResponse> {
+        let now = chrono::Utc::now().timestamp() as f64;
+        let cookie_header = state.cookie_header(url, now);
+        let headers = iframe_headers(parent, url);
+        let jar_str = |f: fn(&JarEntry) -> &str| ctx.jar.map(f).filter(|s| !s.is_empty());
+        self.client
+            .fetch(FetchRequest {
+                url,
+                egress: ctx.egress,
+                user_agent: jar_str(|j| &j.user_agent),
+                accept_language: jar_str(|j| &j.accept_language),
+                cookie_header: cookie_header.as_deref(),
+                extra_headers: &headers,
+                timeout: ctx.timeout.min(IFRAME_BUDGET),
+            })
+            .await
+    }
+
+    /// Breadth-first walk of the page's iframes looking for a manifest URL.
+    /// Best effort: a frame that errors, is challenged or refuses is skipped —
+    /// the browser tier is still there for it. Returns the frame's own URL
+    /// (the Referer the stream expects) with the hit.
+    async fn sniff_iframes(
+        &self,
+        ctx: &ResolveCtx<'_>,
+        state: &mut StorageState,
+        page: &FetchResponse,
+        first: Vec<Url>,
+    ) -> Option<(Url, StreamHit)> {
+        let mut seen = vec![ctx.url.clone(), page.final_url.clone()];
+        let mut level: Vec<(Url, Url)> = first
+            .into_iter()
+            .map(|u| (page.final_url.clone(), u))
+            .collect();
+        for depth in 1..=IFRAME_DEPTH {
+            level.retain(|(_, u)| {
+                let new = !seen.contains(u);
+                if new {
+                    seen.push(u.clone());
+                }
+                new
+            });
+            level.truncate(IFRAMES_PER_LEVEL);
+            let shared = &*state;
+            let pages = futures_util::future::join_all(
+                level
+                    .iter()
+                    .map(|(parent, u)| self.fetch_frame(ctx, shared, parent, u)),
+            )
+            .await;
+
+            let mut next = Vec::new();
+            for mut frame in pages.into_iter().flatten() {
+                if !(200..300).contains(&frame.status)
+                    || looks_like_cloudflare_challenge(
+                        frame.status,
+                        &frame.body,
+                        frame.header("server"),
+                    )
+                {
+                    continue;
+                }
+                state.merge_from(std::mem::take(&mut frame.set_cookies));
+                if let Some(hit) = sniff_stream_url(&frame.body, &frame.final_url)
+                    .filter(|h| pattern_ok(ctx.url_pattern, &h.url))
+                {
+                    tracing::debug!(depth, "fast path: manifest found in an iframe");
+                    return Some((frame.final_url, hit));
+                }
+                if depth < IFRAME_DEPTH {
+                    for u in self.frames_of(ctx, &frame) {
+                        next.push((frame.final_url.clone(), u));
+                    }
+                }
+            }
+            level = next;
+        }
+        None
+    }
+}
+
+/// What a browser sends for a cross-document iframe load: the default
+/// `strict-origin-when-cross-origin` Referer plus matching `Sec-Fetch-*`.
+fn iframe_headers(parent: &Url, frame: &Url) -> Vec<(String, String)> {
+    fetch_headers(parent, frame, "iframe", "navigate")
+}
+
+/// `Referer` + `Sec-Fetch-*` for a load of `frame` started by `parent`.
+fn fetch_headers(parent: &Url, frame: &Url, dest: &str, mode: &str) -> Vec<(String, String)> {
+    let same_origin = parent.origin() == frame.origin();
+    let site = if same_origin {
+        "same-origin"
+    } else if parent.scheme() == frame.scheme()
+        && registrable_domain(parent).ok() == registrable_domain(frame).ok()
+    {
+        "same-site"
+    } else {
+        "cross-site"
+    };
+    let mut h = vec![
+        ("sec-fetch-dest".to_string(), dest.to_string()),
+        ("sec-fetch-mode".to_string(), mode.to_string()),
+        ("sec-fetch-site".to_string(), site.to_string()),
+    ];
+    // An https page sends no Referer at all to an http frame.
+    if !(parent.scheme() == "https" && frame.scheme() == "http") {
+        let referer = if same_origin {
+            let mut p = parent.clone();
+            p.set_fragment(None);
+            let _ = p.set_username("");
+            let _ = p.set_password(None);
+            p.to_string()
+        } else {
+            format!("{}/", parent.origin().ascii_serialization())
+        };
+        h.push(("referer".to_string(), referer));
+    }
+    h
 }
 
 #[async_trait]
@@ -184,13 +347,18 @@ impl Tier for FastPathTier {
             .map(|j| j.accept_language.as_str())
             .filter(|s| !s.is_empty());
 
+        let referer: Vec<(String, String)> = ctx
+            .referer
+            .map(|r| ("referer".to_string(), r.to_string()))
+            .into_iter()
+            .collect();
         let req = FetchRequest {
             url: ctx.url,
             egress: ctx.egress,
             user_agent: ua,
             accept_language: al,
             cookie_header: cookie_header.as_deref(),
-            extra_headers: &[],
+            extra_headers: &referer,
             timeout: ctx.timeout,
         };
 
@@ -216,23 +384,46 @@ impl Tier for FastPathTier {
             return TierOutcome::Escalate(EscalateReason::NeedsJs);
         }
 
-        match sniff_stream_url(&resp.body, &resp.final_url) {
-            Some(hit) if pattern_ok(ctx.url_pattern, &hit.url) => {
-                // Cookies to hand back: jar cookies (if any) plus anything the
-                // response just set.
-                let mut state = ctx.jar.map(|j| j.storage_state.clone()).unwrap_or_default();
-                state.merge_from(std::mem::take(&mut resp.set_cookies));
+        // Cookies to hand back: jar cookies (if any) plus anything the
+        // response just set.
+        let mut state = ctx.jar.map(|j| j.storage_state.clone()).unwrap_or_default();
+        state.merge_from(std::mem::take(&mut resp.set_cookies));
+        let resolved = |page: &Url, hit: StreamHit, state: StorageState| {
+            TierOutcome::Resolved(StreamResult {
+                stream_url: hit.url.to_string(),
+                kind: hit.kind,
+                headers: replay_headers(ctx, page, &state),
+                cookies: state.cookies,
+            })
+        };
 
-                TierOutcome::Resolved(StreamResult {
-                    stream_url: hit.url.to_string(),
-                    kind: hit.kind,
-                    headers: replay_headers(ctx, &state),
-                    cookies: state.cookies,
-                })
+        let miss = match sniff_stream_url(&resp.body, &resp.final_url) {
+            Some(hit) if pattern_ok(ctx.url_pattern, &hit.url) => {
+                return resolved(ctx.url, hit, state);
             }
-            Some(_) => TierOutcome::Escalate(EscalateReason::NotFound),
-            None => TierOutcome::Escalate(EscalateReason::NeedsJs),
+            Some(_) => EscalateReason::NotFound,
+            None => EscalateReason::NeedsJs,
+        };
+
+        // Not in the page itself: most embed pages are a shell around the
+        // player's iframe, and reading that is far cheaper than a browser.
+        let frames = self.frames_of(ctx, &resp);
+        if frames.is_empty() {
+            return TierOutcome::Escalate(miss);
         }
+        let found = tokio::time::timeout(
+            IFRAME_BUDGET,
+            self.sniff_iframes(ctx, &mut state, &resp, frames),
+        )
+        .await
+        .ok()
+        .flatten();
+        let outcome = match found {
+            Some((frame, hit)) => resolved(&frame, hit, state),
+            None => TierOutcome::Escalate(miss),
+        };
+        self.metrics.tier_outcome(TierLabel::Iframe, &outcome);
+        outcome
     }
 }
 
@@ -363,8 +554,9 @@ fn browser_replay_headers(hit: &SniffHit, state: &StorageState) -> Vec<(String, 
     h
 }
 
-/// Headers a caller should replay when fetching the stream URL.
-fn replay_headers(ctx: &ResolveCtx<'_>, state: &StorageState) -> Vec<(String, String)> {
+/// Headers a caller should replay when fetching the stream URL found on
+/// `page` (the requested page, or one of its iframes).
+fn replay_headers(ctx: &ResolveCtx<'_>, page: &Url, state: &StorageState) -> Vec<(String, String)> {
     let mut h = Vec::new();
     if let Some(j) = ctx.jar {
         if !j.user_agent.is_empty() {
@@ -374,9 +566,9 @@ fn replay_headers(ctx: &ResolveCtx<'_>, state: &StorageState) -> Vec<(String, St
             h.push(("accept-language".to_string(), j.accept_language.clone()));
         }
     }
-    h.push(("referer".to_string(), ctx.url.to_string()));
+    h.push(("referer".to_string(), page.to_string()));
     let now = chrono::Utc::now().timestamp() as f64;
-    if let Some(ch) = state.cookie_header(ctx.url, now) {
+    if let Some(ch) = state.cookie_header(page, now) {
         h.push(("cookie".to_string(), ch));
     }
     h
@@ -548,7 +740,9 @@ async fn resolve_inner(state: &AppState, params: ResolveParams) -> Result<Resolv
 
     // Tier 2 — fast path
     if params.mode != Mode::Browser {
-        match state.fast_tier.try_resolve(&ctx).await {
+        let outcome = state.fast_tier.try_resolve(&ctx).await;
+        state.metrics.tier_outcome(TierLabel::Fastpath, &outcome);
+        match outcome {
             TierOutcome::Resolved(stream) => {
                 persist_success(state, &domain, &egress, ctx.jar, &stream).await;
                 return Ok(ResolveOutcome {
@@ -571,7 +765,9 @@ async fn resolve_inner(state: &AppState, params: ResolveParams) -> Result<Resolv
     // Tier 3 — browser sniff
     if params.mode != Mode::Fast {
         if let Some(browser_tier) = &state.browser_tier {
-            match browser_tier.try_resolve(&ctx).await {
+            let outcome = browser_tier.try_resolve(&ctx).await;
+            state.metrics.tier_outcome(TierLabel::Browser, &outcome);
+            match outcome {
                 TierOutcome::Resolved(stream) => {
                     persist_success(state, &domain, &egress, ctx.jar, &stream).await;
                     return Ok(ResolveOutcome {
@@ -599,6 +795,9 @@ async fn resolve_inner(state: &AppState, params: ResolveParams) -> Result<Resolv
         if let Some(outcome) =
             try_flaresolverr(state, &domain, &egress, &params, globset.as_ref()).await
         {
+            state
+                .metrics
+                .tier_outcome(TierLabel::Flaresolverr, &outcome);
             match outcome {
                 TierOutcome::Resolved(stream) => {
                     let fresh = state.jar.get_fresh(&domain, &egress).await;
@@ -655,10 +854,23 @@ async fn try_flaresolverr(
         }
     }
 
-    let sol = match fs
+    // One heavyweight browser at a time: ours is stopped, and can't restart,
+    // while the delegate runs its own.
+    let pause = match &state.browser {
+        Some(b) => match b.pause(params.timeout).await {
+            Some(p) => p,
+            None => {
+                tracing::warn!("tier 3b: browser still busy, not delegating to flaresolverr");
+                return None;
+            }
+        },
+        None => Default::default(),
+    };
+    let solved = fs
         .solve(&params.url, egress.proxy.as_ref(), params.timeout)
-        .await
-    {
+        .await;
+    drop(pause);
+    let sol = match solved {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "tier 3b: flaresolverr delegate failed");
@@ -875,6 +1087,108 @@ pub fn normalize_sniff_pattern(p: &str) -> String {
     }
 }
 
+/// Share of a sniff's time the plain-HTTP attempt may use. The caller stops
+/// waiting at its own timeout, so whatever is spent here the browser loses.
+const STATIC_SNIFF_BUDGET: Duration = Duration::from_secs(4);
+
+/// Only a pattern naming a manifest can be answered from the page's HTML.
+/// Anything else (a token endpoint, an extensionless playlist) is a request
+/// the page's script builds, so trying would just delay the browser.
+fn wants_manifest(patterns: &[String]) -> bool {
+    patterns.iter().any(|p| {
+        let p = p.to_ascii_lowercase();
+        p.contains("m3u8") || p.contains("mpd")
+    })
+}
+
+/// A manifest with something to play, not an error page or an empty decoy.
+fn is_playable_manifest(body: &str) -> bool {
+    let b = body.trim_start_matches('\u{feff}').trim_start();
+    if b.starts_with("#EXTM3U") {
+        return b.contains("#EXT-X-STREAM-INF") || b.contains("#EXTINF");
+    }
+    b.starts_with('<') && b.contains("<MPD") && b.contains("<Period")
+}
+
+/// `/v1/sniff` without a browser: find the manifest in the HTML, then prove it
+/// plays. Unlike an intercepted request, a URL read from a page may lack a
+/// token or be a leftover, so it is fetched with the very headers handed back
+/// to the caller — twice, because the caller will fetch it again and a
+/// single-use link must go to the browser instead. The jar is left alone: the
+/// fast client's User-Agent must not end up pinned on Chromium.
+async fn static_sniff(state: &AppState, ctx: &ResolveCtx<'_>) -> TierOutcome {
+    let stream = match state.fast_tier.try_resolve(ctx).await {
+        TierOutcome::Resolved(s) => s,
+        other => return other,
+    };
+    let miss = TierOutcome::Escalate(EscalateReason::NotFound);
+    let Ok(url) = Url::parse(&stream.stream_url) else {
+        return miss;
+    };
+    if crate::ssrf::guard_url(&url, state.config.server.allow_private_targets).is_err()
+        || state
+            .blocklist
+            .is_blocked(url.host_str().unwrap_or_default())
+    {
+        return miss;
+    }
+    let header = |name: &str| {
+        stream
+            .headers
+            .iter()
+            .find(|(k, _)| k == name)
+            .map(|(_, v)| v.clone())
+    };
+    // The page or iframe the URL was found on.
+    let page = header("referer")
+        .and_then(|r| Url::parse(&r).ok())
+        .unwrap_or_else(|| ctx.url.clone());
+
+    let mut headers = fetch_headers(&page, &url, "empty", "cors");
+    headers.push(("accept".into(), "*/*".into()));
+    let ua =
+        header("user-agent").unwrap_or_else(|| crate::fastpath::DEFAULT_USER_AGENT.to_string());
+    headers.extend(crate::fastpath::client_hints(&ua).into_iter().flatten());
+    headers.push(("user-agent".into(), ua));
+    if let Some(al) = header("accept-language") {
+        headers.push(("accept-language".into(), al));
+    }
+    if page.origin() != url.origin() {
+        headers.push(("origin".into(), page.origin().ascii_serialization()));
+    }
+    let cookies = StorageState {
+        cookies: stream.cookies.clone(),
+        ..Default::default()
+    };
+    let now = chrono::Utc::now().timestamp() as f64;
+    if let Some(c) = cookies.cookie_header(&url, now) {
+        headers.push(("cookie".into(), c));
+    }
+
+    for _ in 0..2 {
+        let got = state
+            .fast
+            .fetch(FetchRequest {
+                url: &url,
+                egress: ctx.egress,
+                user_agent: None,
+                accept_language: None,
+                cookie_header: None,
+                extra_headers: &headers,
+                timeout: ctx.timeout,
+            })
+            .await;
+        match got {
+            Ok(r) if (200..300).contains(&r.status) && is_playable_manifest(&r.body) => {}
+            _ => {
+                tracing::debug!("sniff: manifest in the page's HTML doesn't play as is");
+                return miss;
+            }
+        }
+    }
+    TierOutcome::Resolved(StreamResult { headers, ..stream })
+}
+
 /// Optional browser-side hints for `/v1/sniff`.
 #[derive(Debug, Default, Clone)]
 pub struct SniffHints {
@@ -934,7 +1248,7 @@ async fn browser_sniff_inner(
     let jar_entry = state.jar.get_fresh(&domain, &egress).await;
     let globset = globset_for(&url_pattern)?;
 
-    let ctx = ResolveCtx {
+    let mut ctx = ResolveCtx {
         url: &trigger,
         registrable_domain: &domain,
         egress: &egress,
@@ -948,7 +1262,27 @@ async fn browser_sniff_inner(
         referer: hints.referer.as_deref().filter(|r| !r.is_empty()),
     };
 
-    match tier.try_resolve(&ctx).await {
+    // Whatever goes wrong here is not an answer: the browser decides.
+    if ctx.interact_js.is_none() && wants_manifest(&url_pattern) {
+        let started = std::time::Instant::now();
+        ctx.timeout = STATIC_SNIFF_BUDGET.min(timeout / 4);
+        let outcome = tokio::time::timeout(ctx.timeout, static_sniff(state, &ctx))
+            .await
+            .unwrap_or(TierOutcome::Escalate(EscalateReason::NotFound));
+        state.metrics.tier_outcome(TierLabel::Fastpath, &outcome);
+        if let TierOutcome::Resolved(stream) = outcome {
+            tracing::info!(domain, "sniff: answered without a browser");
+            return Ok(SniffResult {
+                intercepted_url: stream.stream_url,
+                headers: stream.headers,
+            });
+        }
+        ctx.timeout = timeout.saturating_sub(started.elapsed());
+    }
+
+    let outcome = tier.try_resolve(&ctx).await;
+    state.metrics.tier_outcome(TierLabel::Browser, &outcome);
+    match outcome {
         TierOutcome::Resolved(stream) => {
             persist_success(state, &domain, &egress, ctx.jar, &stream).await;
             Ok(SniffResult {
@@ -1049,6 +1383,97 @@ async fn browser_eval_inner(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn only_manifest_patterns_are_tried_without_a_browser() {
+        let w = |p: &str| wants_manifest(&[p.to_string()]);
+        assert!(w("*.m3u8*") && w("*M3U8*") && w("*.mpd"));
+        assert!(!w("*playlist*") && !w("*playlist-token*"));
+    }
+
+    #[test]
+    fn a_playable_manifest_has_content() {
+        assert!(is_playable_manifest("\u{feff}#EXTM3U\n#EXTINF:4,\na.ts"));
+        assert!(is_playable_manifest(
+            "#EXTM3U\n#EXT-X-STREAM-INF:BANDWIDTH=1\nv.m3u8"
+        ));
+        assert!(is_playable_manifest(
+            "<?xml version=\"1.0\"?><MPD><Period/></MPD>"
+        ));
+        for bad in ["", "#EXTM3U\n", "<html>gone</html>", "{\"error\":1}"] {
+            assert!(!is_playable_manifest(bad), "{bad}");
+        }
+    }
+
+    #[test]
+    fn iframe_headers_match_a_browser_navigation() {
+        let u = |s: &str| Url::parse(s).unwrap();
+        let get = |p: &str, f: &str, k: &str| {
+            iframe_headers(&u(p), &u(f))
+                .into_iter()
+                .find(|(n, _)| n == k)
+                .map(|(_, v)| v)
+        };
+        let page = "https://www.example.com/watch?id=1#t";
+        for (frame, site, referer) in [
+            (
+                "https://www.example.com/p",
+                "same-origin",
+                Some("https://www.example.com/watch?id=1"),
+            ),
+            (
+                "https://cdn.example.com/p",
+                "same-site",
+                Some("https://www.example.com/"),
+            ),
+            (
+                "https://player.example.net/p",
+                "cross-site",
+                Some("https://www.example.com/"),
+            ),
+            ("http://player.example.net/p", "cross-site", None),
+        ] {
+            assert_eq!(get(page, frame, "sec-fetch-site").as_deref(), Some(site));
+            assert_eq!(get(page, frame, "referer").as_deref(), referer, "{frame}");
+        }
+    }
+
+    #[test]
+    fn frames_to_private_hosts_are_dropped() {
+        let settings = Arc::new(crate::settings::RuntimeSettings::new(Default::default()));
+        let tier = FastPathTier::new(
+            Arc::new(crate::fastpath::WreqClient::new(false, settings)),
+            false,
+            Arc::new(Blocklist::new(Default::default())),
+            Arc::new(Metrics::new()),
+        );
+        let url = Url::parse("https://example.com/").unwrap();
+        let page = FetchResponse {
+            status: 200,
+            final_url: url.clone(),
+            headers: vec![],
+            body: r#"<iframe src="http://127.0.0.1/a"></iframe>
+                <iframe src="http://169.254.169.254/"></iframe><iframe src="/ok"></iframe>"#
+                .into(),
+            set_cookies: vec![],
+        };
+        let egress = crate::egress::Egress::direct();
+        let ctx = ResolveCtx {
+            url: &url,
+            registrable_domain: "example.com",
+            egress: &egress,
+            mode: Mode::Auto,
+            url_pattern: &DEFAULT_GLOBSET,
+            timeout: Duration::from_secs(1),
+            block_resources: true,
+            block_trackers: true,
+            jar: None,
+            interact_js: None,
+            referer: None,
+        };
+        let got = tier.frames_of(&ctx, &page);
+        assert_eq!(got, [Url::parse("https://example.com/ok").unwrap()]);
+    }
 
     #[test]
     fn registrable_domain_collapses_subdomains() {

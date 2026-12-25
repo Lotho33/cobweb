@@ -90,7 +90,7 @@ async fn get_returns_the_documented_defaults() {
     assert_eq!(body["jar_default_ttl_secs"], json!(2700));
     assert_eq!(body["jar_fail_streak"], json!(3));
     assert_eq!(body["flaresolverr_session_ttl_secs"], json!(1800));
-    assert_eq!(body["idle_shutdown_secs"], json!(900));
+    assert_eq!(body["idle_shutdown_secs"], json!(60));
 }
 
 #[tokio::test]

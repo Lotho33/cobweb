@@ -22,6 +22,12 @@ Requests go through tiers, cheapest first:
 1. **Fast path** — an impersonated HTTP GET (`wreq` / BoringSSL) with the
    per-domain cookie jar attached. If the player HTML already contains the
    manifest URL, that's the whole request: ~10 MB resident, no browser.
+   If it doesn't, the page's iframes are fetched the same way (two levels
+   deep) before giving up on plain HTTP. Two common script encodings (the
+   `eval(function(p,a,c,k,e,d)…)` packer and `atob("…")`) are read too,
+   without running any script. `/v1/sniff` starts here too when
+   its pattern names a manifest (`*.m3u8*`, `*.mpd`) and no `interact_js` is
+   given; the URL is returned only if it downloads as a real playlist, twice.
 2. **Browser sniff** — a single headless Chromium, driven over the DevTools
    protocol, watches the network for the `*.m3u8` / `*.mpd` the page
    requests. Used only when the fast path can't see the URL.
@@ -30,7 +36,9 @@ Requests go through tiers, cheapest first:
    FlareSolverr instance and retry the sniff with the cookies it returns.
    Point `[flaresolverr].endpoint` at it; unset by default. Its browser has
    no SSRF guard of its own: run it on an isolated container network, not
-   the host's.
+   the host's. cobweb stops its own Chromium while the delegate works, so
+   the two never use memory at the same time; other browser requests queue
+   meanwhile.
 
 If every tier fails on a challenge, cobweb returns a structured
 `needs_manual_solve` error — it has no interactive solve capability of its

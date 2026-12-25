@@ -115,6 +115,22 @@ pub trait BrowserEngine: Send + Sync {
     /// pushed from `PATCH /v1/settings` (`src/settings.rs`). Default no-op —
     /// only `CdpEngine` has a reaper to tune; `MockEngine` doesn't need one.
     fn set_idle_shutdown_secs(&self, _secs: u64) {}
+
+    /// Stop the browser and keep it stopped until the returned guard drops:
+    /// waits up to `wait` for live contexts to finish, and holds back new
+    /// ones. Taken around a FlareSolverr delegation so two heavyweight
+    /// browsers never share the box. `None` = still busy after `wait`.
+    async fn pause(&self, _wait: Duration) -> Option<EnginePause> {
+        Some(EnginePause::default())
+    }
+}
+
+/// Held while a [`BrowserEngine`] is paused; dropping it lets the browser
+/// relaunch (lazily, on the next acquire).
+#[derive(Default)]
+pub struct EnginePause {
+    /// Every context permit of the engine; released on drop.
+    pub(crate) _permits: Option<tokio::sync::OwnedSemaphorePermit>,
 }
 
 #[async_trait]

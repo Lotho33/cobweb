@@ -15,6 +15,6 @@ pub mod mock;
 
 pub use cdp_engine::CdpEngine;
 pub use engine::{
-    BrowserContext, BrowserEngine, BrowserError, BrowserResult, ContextOptions, PageLoad, SniffHit,
-    WaitFor,
+    BrowserContext, BrowserEngine, BrowserError, BrowserResult, ContextOptions, EnginePause,
+    PageLoad, SniffHit, WaitFor,
 };

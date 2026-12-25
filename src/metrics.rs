@@ -5,7 +5,7 @@ use std::fmt::Write as _;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::Mutex;
 
-use crate::pipeline::ViaTier;
+use crate::pipeline::{EscalateReason, TierOutcome, ViaTier};
 use crate::util::BoundedMap;
 
 /// Cap on distinct domains tracked for the per-domain counters. The label key
@@ -15,6 +15,18 @@ use crate::util::BoundedMap;
 /// an unbounded `/metrics` response size for anyone who can reach the API.
 const DOMAIN_CAP: usize = 4096;
 
+/// Tiers with their own outcome counters. `Iframe` is the part of the fast
+/// path that follows embeds: its runs are included in `Fastpath`'s too.
+#[derive(Debug, Clone, Copy)]
+pub enum TierLabel {
+    Fastpath,
+    Iframe,
+    Browser,
+    Flaresolverr,
+}
+const TIER_NAMES: [&str; 4] = ["fastpath", "iframe", "browser", "flaresolverr"];
+const OUTCOME_NAMES: [&str; 5] = ["resolved", "challenge", "needs_js", "not_found", "failed"];
+
 pub struct Metrics {
     pub resolve_total: AtomicU64,
     pub resolve_ok: AtomicU64,
@@ -23,6 +35,8 @@ pub struct Metrics {
     pub challenges: AtomicU64,
     /// resolved count per `via_tier` label.
     via: [AtomicU64; 5],
+    /// `[tier][outcome]` — see [`TIER_NAMES`] / [`OUTCOME_NAMES`].
+    tiers: [[AtomicU64; 5]; 4],
     /// per registrable-domain: (attempts, ok, challenges). Capped — see
     /// [`DOMAIN_CAP`].
     per_domain: Mutex<BoundedMap<String, [u64; 3]>>,
@@ -37,6 +51,7 @@ impl Default for Metrics {
             resolve_error: AtomicU64::default(),
             challenges: AtomicU64::default(),
             via: Default::default(),
+            tiers: Default::default(),
             per_domain: Mutex::new(BoundedMap::new(DOMAIN_CAP)),
         }
     }
@@ -76,6 +91,18 @@ impl Metrics {
     /// A challenge was hit (fast path or browser) even if it was later solved.
     pub fn challenge_hit(&self) {
         self.challenges.fetch_add(1, Ordering::Relaxed);
+    }
+
+    /// One tier ran during a resolve or a sniff and ended with `outcome`.
+    pub fn tier_outcome(&self, tier: TierLabel, outcome: &TierOutcome) {
+        let o = match outcome {
+            TierOutcome::Resolved(_) => 0,
+            TierOutcome::Escalate(EscalateReason::Challenge) => 1,
+            TierOutcome::Escalate(EscalateReason::NeedsJs) => 2,
+            TierOutcome::Escalate(EscalateReason::NotFound) => 3,
+            TierOutcome::Failed(_) => 4,
+        };
+        self.tiers[tier as usize][o].fetch_add(1, Ordering::Relaxed);
     }
 
     fn bump_domain(&self, domain: &str, f: impl FnOnce(&mut [u64; 3])) {
@@ -146,6 +173,17 @@ impl Metrics {
                 "cobweb_resolve_via_total{{tier=\"{name}\"}} {}",
                 self.via[i].load(Ordering::Relaxed)
             );
+        }
+
+        let _ = writeln!(o, "# HELP cobweb_tier_runs_total tiers run by resolve and sniff requests, by outcome (iframe is a subset of fastpath)\n# TYPE cobweb_tier_runs_total counter");
+        for (tier, counts) in TIER_NAMES.iter().zip(&self.tiers) {
+            for (outcome, n) in OUTCOME_NAMES.iter().zip(counts) {
+                let _ = writeln!(
+                    o,
+                    "cobweb_tier_runs_total{{tier=\"{tier}\",outcome=\"{outcome}\"}} {}",
+                    n.load(Ordering::Relaxed)
+                );
+            }
         }
 
         {

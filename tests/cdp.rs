@@ -560,3 +560,68 @@ async fn plain_403_is_forbidden_but_cf_mitigated_is_a_challenge() {
     cx.close().await;
     engine.shutdown().await;
 }
+
+#[tokio::test]
+async fn pause_stops_chromium_and_holds_back_new_contexts() {
+    if !have_chromium() {
+        eprintln!("skip pause_stops_chromium_and_holds_back_new_contexts: no chromium on PATH");
+        return;
+    }
+    let engine = Arc::new(CdpEngine::new(headless_cfg(), 2, 0, true, no_blocklist()));
+    let cx = engine.acquire(ctx_opts().await).await.expect("acquire");
+    assert!(
+        engine.pause(Duration::from_millis(200)).await.is_none(),
+        "a live context must not be killed"
+    );
+    cx.close().await;
+
+    let pause = engine
+        .pause(Duration::from_secs(5))
+        .await
+        .expect("idle engine pauses");
+    // Neither entry point may launch Chromium while paused.
+    let short = Duration::from_millis(500);
+    assert!(tokio::time::timeout(short, engine.ensure_ready())
+        .await
+        .is_err());
+    assert!(
+        tokio::time::timeout(short, engine.acquire(ctx_opts().await))
+            .await
+            .is_err()
+    );
+
+    drop(pause);
+    let cx = engine.acquire(ctx_opts().await).await.expect("relaunch");
+    cx.close().await;
+    engine.shutdown().await;
+}
+
+/// A page that never yields its main thread can't answer the challenge probe;
+/// the sniff must still end at the timeout it was given.
+#[tokio::test]
+async fn a_stuck_page_does_not_outlast_the_sniff_timeout() {
+    if !have_chromium() {
+        eprintln!("skip a_stuck_page_does_not_outlast_the_sniff_timeout: no chromium on PATH");
+        return;
+    }
+    let upstream = MockServer::start().await;
+    Mock::given(method("GET"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_raw(b"<script>for(;;){}</script>".to_vec(), "text/html"),
+        )
+        .mount(&upstream)
+        .await;
+    let engine = CdpEngine::new(headless_cfg(), 2, 0, true, no_blocklist());
+    engine.ensure_ready().await.expect("Chromium should launch");
+    let patterns = build_globset(&["*.m3u8".to_string()]).unwrap();
+    let mut cx = engine.acquire(ctx_opts().await).await.expect("acquire");
+    let started = std::time::Instant::now();
+    let trigger = Url::parse(&upstream.uri()).unwrap();
+    cx.sniff(&trigger, &patterns, Duration::from_secs(5), None, None)
+        .await
+        .expect_err("nothing to find");
+    cx.close().await;
+    let took = started.elapsed();
+    assert!(took < Duration::from_secs(8), "took {took:?}");
+}

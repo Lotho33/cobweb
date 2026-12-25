@@ -215,6 +215,85 @@ async fn resolve_finds_hls_on_fast_path_and_writes_jar() {
     assert!(files[0].starts_with("127.0.0.1__direct"));
 }
 
+/// Mount `body` as an HTML page at `at`.
+async fn mount_page(app: &TestApp, at: &str, body: &str) {
+    Mock::given(method("GET"))
+        .and(path(at))
+        .respond_with(ResponseTemplate::new(200).set_body_string(body))
+        .mount(&app.upstream)
+        .await;
+}
+
+#[tokio::test]
+async fn resolve_follows_nested_iframes_without_a_browser() {
+    let app = TestApp::spawn().await;
+    let up = app.upstream.uri();
+    mount_page(
+        &app,
+        "/watch",
+        r#"<iframe src="/ad"></iframe><iframe data-src="/shell?a=1&amp;b=2"></iframe>"#,
+    )
+    .await;
+    // The frame that errors must not spoil the others; nor must a loop.
+    Mock::given(method("GET"))
+        .and(path("/shell"))
+        .and(wiremock::matchers::query_param("b", "2"))
+        .and(wiremock::matchers::header(
+            "referer",
+            format!("{up}/watch").as_str(),
+        ))
+        .and(wiremock::matchers::header("sec-fetch-dest", "iframe"))
+        .respond_with(
+            ResponseTemplate::new(200).set_body_string(
+                r#"<iframe src="/watch"></iframe><iframe src="/player"></iframe>"#,
+            ),
+        )
+        .mount(&app.upstream)
+        .await;
+    mount_page(
+        &app,
+        "/player",
+        r#"<script>file: "/hls/master.m3u8"</script>"#,
+    )
+    .await;
+
+    let (status, body) = app
+        .post("/v1/resolve", json!({ "url": format!("{up}/watch") }))
+        .await;
+    assert_eq!(status, 200, "body: {body}");
+    assert_eq!(body["via_tier"], json!("fastpath"));
+    assert_eq!(body["stream_url"], json!(format!("{up}/hls/master.m3u8")));
+    assert_eq!(body["headers"]["referer"], json!(format!("{up}/player")));
+
+    let (_, m) = app.get_text("/metrics").await;
+    for tier in ["fastpath", "iframe"] {
+        let line = format!("cobweb_tier_runs_total{{tier=\"{tier}\",outcome=\"resolved\"}} 1");
+        assert!(m.contains(&line), "missing {line} in:\n{m}");
+    }
+}
+
+#[tokio::test]
+async fn iframes_past_the_depth_limit_are_not_followed() {
+    let app = TestApp::spawn().await;
+    for (at, next) in [("/0", "/1"), ("/1", "/2"), ("/2", "/3")] {
+        mount_page(&app, at, &format!(r#"<iframe src="{next}"></iframe>"#)).await;
+    }
+    Mock::given(method("GET"))
+        .and(path("/3"))
+        .respond_with(ResponseTemplate::new(200).set_body_string(r#"file: "/x.m3u8""#))
+        .expect(0)
+        .mount(&app.upstream)
+        .await;
+    let (status, body) = app
+        .post(
+            "/v1/resolve",
+            json!({ "url": format!("{}/0", app.upstream.uri()) }),
+        )
+        .await;
+    assert_eq!(status, 422, "body: {body}");
+    assert_eq!(body["kind"], json!("needs_browser"));
+}
+
 #[tokio::test]
 async fn resolve_on_cloudflare_challenge_asks_for_manual_solve() {
     let app = TestApp::spawn().await;

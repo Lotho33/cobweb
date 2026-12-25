@@ -21,6 +21,45 @@ use crate::jar::Cookie;
 use crate::settings::RuntimeSettings;
 use crate::util::BoundedMap;
 
+/// The User-Agent [`WreqClient`] sends on its own (set by its emulation
+/// profile, checked by a test): what a caller must replay when a stream was
+/// found without a jar-pinned one.
+pub const DEFAULT_USER_AGENT: &str = "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/147.0.0.0 Safari/537.36";
+
+/// The `sec-ch-ua*` headers Chrome sends with `ua`, or `None` if `ua` isn't a
+/// Chromium one. The emulation profile has its own fixed set, so a jar-pinned
+/// User-Agent needs these or the request names two browsers at once.
+pub fn client_hints(ua: &str) -> Option<[(String, String); 3]> {
+    let major: usize = ua
+        .split_once("Chrome/")?
+        .1
+        .split(|c: char| !c.is_ascii_digit())
+        .next()?
+        .parse()
+        .ok()?;
+    let platform = [
+        ("Android", "Android"),
+        ("Windows", "Windows"),
+        ("Macintosh", "macOS"),
+        ("CrOS", "Chrome OS"),
+        ("Linux", "Linux"),
+    ]
+    .iter()
+    .find(|(token, _)| ua.contains(token))?
+    .1;
+    let (grease, grease_major, order) = crate::browser::cdp_engine::grease_brand(major);
+    let mut brands = [const { String::new() }; 3];
+    brands[order[0]] = format!("\"{grease}\";v=\"{grease_major}\"");
+    brands[order[1]] = format!("\"Chromium\";v=\"{major}\"");
+    brands[order[2]] = format!("\"Google Chrome\";v=\"{major}\"");
+    let mobile = if ua.contains("Mobile") { "?1" } else { "?0" };
+    Some([
+        ("sec-ch-ua".into(), brands.join(", ")),
+        ("sec-ch-ua-mobile".into(), mobile.into()),
+        ("sec-ch-ua-platform".into(), format!("\"{platform}\"")),
+    ])
+}
+
 /// What the pipeline hands the client for one fetch.
 pub struct FetchRequest<'a> {
     pub url: &'a Url,
@@ -262,6 +301,9 @@ impl FastClient for WreqClient {
         let mut rb = client.get(req.url.as_str()).timeout(req.timeout);
         if let Some(ua) = req.user_agent {
             rb = rb.header("user-agent", ua);
+            for (k, v) in client_hints(ua).into_iter().flatten() {
+                rb = rb.header(k, v);
+            }
         }
         if let Some(al) = req.accept_language {
             rb = rb.header("accept-language", al);
@@ -488,9 +530,128 @@ pub fn looks_like_cloudflare_challenge(
     has_marker || ((status == 403 || status == 503) && cf_server && lc.contains("challenge"))
 }
 
-/// Look for an HLS/DASH URL in a player page. Ordered: explicit player-config
-/// keys first (least likely to be a decoy), then any bare `*.m3u8`/`*.mpd`.
+/// Look for an HLS/DASH URL in a player page: inside the scripts
+/// [`decoded_scripts`] can read, then as written.
 pub fn sniff_stream_url(body: &str, base: &Url) -> Option<StreamHit> {
+    // Decoded first: a packed script's raw text can look like a URL whose
+    // words are still dictionary indices (`//C.D/E.m3u8`).
+    // Packers get nested (packed inside packed, or base64 of packed).
+    let mut texts = decoded_scripts(body);
+    for _ in 0..2 {
+        if let Some(hit) = texts.iter().find_map(|t| sniff_plain(t, base)) {
+            return Some(hit);
+        }
+        texts = texts.iter().flat_map(|t| decoded_scripts(t)).collect();
+    }
+    sniff_plain(body, base)
+}
+
+/// Caps on [`decoded_scripts`]: the page chooses its input, and a packer's
+/// dictionary can expand a small script a thousandfold.
+const MAX_DECODED: usize = 16;
+const MAX_DECODED_BYTES: usize = 1024 * 1024;
+
+/// Plain text of the two encodings player pages wrap their config in, undone
+/// without running any script: `eval(function(p,a,c,k,e,d){…}('…',62,9,'…'))`
+/// (the "Dean Edwards" packer) and `atob("…")` literals.
+fn decoded_scripts(body: &str) -> Vec<String> {
+    use base64::{alphabet, engine::GeneralPurpose, engine::GeneralPurposeConfig, Engine};
+    use once_cell_regex::*;
+
+    let mut out = Vec::new();
+    if body.contains(".split('|')") || body.contains(".split(\"|\")") {
+        out.extend(
+            PACKED
+                .get()
+                .captures_iter(body)
+                .take(MAX_DECODED)
+                .filter_map(|c| {
+                    let quoted = |a: usize, b: usize| c.get(a).or(c.get(b)).map(|m| m.as_str());
+                    unpack(
+                        &unescape_js(quoted(1, 2)?),
+                        c[3].parse().ok()?,
+                        &unescape_js(quoted(4, 5)?),
+                    )
+                }),
+        );
+    }
+    if body.contains("atob") {
+        // As lenient as `atob()`: padding is optional.
+        let b64 = GeneralPurpose::new(
+            &alphabet::STANDARD,
+            GeneralPurposeConfig::new()
+                .with_decode_padding_mode(base64::engine::DecodePaddingMode::Indifferent),
+        );
+        out.extend(
+            ATOB.get()
+                .captures_iter(body)
+                .take(MAX_DECODED)
+                .filter_map(|c| b64.decode(&c[1]).ok())
+                .filter_map(|b| String::from_utf8(b).ok()),
+        );
+    }
+    out
+}
+
+/// Undo the packer: every word of `payload` is an index, in base `radix`, into
+/// the `|`-separated `dict`. An empty entry stands for the word itself.
+fn unpack(payload: &str, radix: usize, dict: &str) -> Option<String> {
+    if !(2..=62).contains(&radix) {
+        return None;
+    }
+    let dict: Vec<&str> = dict.split('|').collect();
+    let index = |word: &str| {
+        word.bytes().try_fold(0usize, |n, b| {
+            let digit = match b {
+                b'0'..=b'9' => b - b'0',
+                b'a'..=b'z' => b - b'a' + 10,
+                b'A'..=b'Z' => b - b'A' + 36,
+                _ => return None,
+            } as usize;
+            (digit < radix).then_some(())?;
+            n.checked_mul(radix)?.checked_add(digit)
+        })
+    };
+    let mut out = String::with_capacity(payload.len() * 2);
+    let mut last = 0;
+    for m in once_cell_regex::WORD.get().find_iter(payload) {
+        let word = m.as_str();
+        out.push_str(&payload[last..m.start()]);
+        out.push_str(
+            index(word)
+                .and_then(|i| dict.get(i))
+                .filter(|w| !w.is_empty())
+                .unwrap_or(&word),
+        );
+        last = m.end();
+        if out.len() > MAX_DECODED_BYTES {
+            return None;
+        }
+    }
+    out.push_str(&payload[last..]);
+    Some(out)
+}
+
+/// Drop the backslashes of a JS string literal (`\'`, `\\`, `\/`).
+fn unescape_js(s: &str) -> String {
+    let mut out = String::with_capacity(s.len());
+    let mut chars = s.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '\\' => match chars.next() {
+                Some('n' | 'r' | 't') => out.push(' '),
+                Some(e) => out.push(e),
+                None => {}
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+/// Explicit player-config keys first (least likely to be a decoy), then any
+/// bare `*.m3u8`/`*.mpd`.
+fn sniff_plain(body: &str, base: &Url) -> Option<StreamHit> {
     use once_cell_regex::*;
 
     for re in [KEYED_SOURCE.get(), BARE_MANIFEST.get()] {
@@ -524,6 +685,38 @@ pub fn sniff_stream_url(body: &str, base: &Url) -> Option<StreamHit> {
     None
 }
 
+/// `http(s)` iframe targets of a page, in document order, deduplicated and
+/// capped at `max`. Lazy-load attributes (`data-src`) count too: that's where
+/// click-to-play pages park the real player.
+pub fn iframe_urls(body: &str, base: &Url, max: usize) -> Vec<Url> {
+    use once_cell_regex::*;
+
+    let mut out: Vec<Url> = Vec::new();
+    for tag in IFRAME_TAG.get().find_iter(body) {
+        for caps in IFRAME_SRC.get().captures_iter(tag.as_str()) {
+            if out.len() >= max {
+                return out;
+            }
+            let raw = caps
+                .get(1)
+                .or_else(|| caps.get(2))
+                .map_or("", |m| m.as_str())
+                .trim();
+            if raw.is_empty() {
+                continue;
+            }
+            let Ok(mut u) = base.join(&raw.replace("&amp;", "&")) else {
+                continue;
+            };
+            u.set_fragment(None);
+            if matches!(u.scheme(), "http" | "https") && !out.contains(&u) {
+                out.push(u);
+            }
+        }
+    }
+    out
+}
+
 /// Tiny lazily-compiled regex holder so we don't pull `once_cell`/`lazy_static`
 /// just for this. `OnceLock` is in std.
 mod once_cell_regex {
@@ -546,6 +739,19 @@ mod once_cell_regex {
         r#"(?i)(?:"?(?:file|source|src|hls|dash|url|playlist|manifest)"?\s*[:=]\s*)["'](?P<u>[^"'<>\s]+?\.(?:m3u8|mpd)(?:\?[^"'<>\s]*)?)["']"#,
     );
 
+    /// `}('payload',radix,count,'a|b|c'.split('|')` — the packer's arguments.
+    pub static PACKED: LazyRe = LazyRe::new(
+        r#"\}\s*\(\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*,\s*(\d{1,2})\s*,\s*\d+\s*,\s*(?:'((?:[^'\\]|\\.)*)'|"((?:[^"\\]|\\.)*)")\s*\.split\("#,
+    );
+    pub static WORD: LazyRe = LazyRe::new(r"(?-u:\w)+");
+    pub static ATOB: LazyRe = LazyRe::new(r#"\batob\(\s*["']([A-Za-z0-9+/]{12,}={0,2})["']"#);
+
+    pub static IFRAME_TAG: LazyRe = LazyRe::new(r"(?i)<iframe\s[^>]*>");
+
+    /// `src="…"`, `data-src='…'`, `data-lazy-src="…"` inside an iframe tag.
+    pub static IFRAME_SRC: LazyRe =
+        LazyRe::new(r#"(?i)\s(?:data-(?:lazy-)?)?src\s*=\s*(?:"([^"]*)"|'([^']*)')"#);
+
     /// Any bare occurrence of an absolute or root-relative manifest URL.
     pub static BARE_MANIFEST: LazyRe =
         LazyRe::new(r#"(?i)((?:https?:)?/{1,2}[^"'<>\s\\]+?\.(?:m3u8|mpd)(?:\?[^"'<>\s\\]*)?)"#);
@@ -557,6 +763,64 @@ mod tests {
 
     fn base() -> Url {
         Url::parse("https://example.com/embed/movie/123").unwrap()
+    }
+
+    #[test]
+    fn sniffs_packed_and_base64_scripts() {
+        use base64::Engine;
+        let b64 = |s: &str| base64::engine::general_purpose::STANDARD.encode(s);
+        let base = Url::parse("https://p.example/e/1").unwrap();
+        let find = |body: &str| sniff_stream_url(body, &base).map(|h| h.url.to_string());
+
+        // Same shape as the reference packer's output, base 62: `A` is 36.
+        let mut words: Vec<String> = (0..36).map(|i| format!("w{i}")).collect();
+        words[29].clear(); // `t` stands for itself
+        let packed = format!(
+            r#"eval(function(p,a,c,k,e,d){{while(c--){{}}return p}}('0 1={{A:"B://C.D/E.F?t=G"}};1.H(\'I\')',62,45,'{}|file|https|cdn|example|v||abc|play|it'.split('|'),0,{{}}))"#,
+            words.join("|")
+        );
+        let packed = packed.replace("E.F?t=G", "E.m3u8?t=G");
+        assert_eq!(
+            find(&packed).as_deref(),
+            Some("https://cdn.example/v.m3u8?t=abc")
+        );
+
+        let url = "https://cdn.example/b.m3u8?x=1";
+        assert_eq!(
+            find(&format!(
+                r#"play(atob("{}"))"#,
+                b64(url).trim_end_matches('=')
+            ))
+            .as_deref(),
+            Some(url)
+        );
+        // Nested: base64 of a packed script.
+        assert!(find(&format!("eval(atob('{}'))", b64(&packed))).is_some());
+        // Nothing usable, nothing found; an expansion bomb is dropped.
+        assert!(find("eval(atob('AAAAAAAAAAAAAAAA')); x.split('|')").is_none());
+        let bomb = format!(
+            "}}('{}',2,1,'{}'.split('|')",
+            "0 ".repeat(50_000),
+            "a".repeat(50_000)
+        );
+        assert!(decoded_scripts(&bomb).is_empty());
+    }
+
+    #[test]
+    fn client_hints_agree_with_the_user_agent() {
+        // Same brands, order and GREASE the emulation profile sends for 147.
+        let h = client_hints(DEFAULT_USER_AGENT).unwrap();
+        assert_eq!(
+            h[0].1,
+            r#""Google Chrome";v="147", "Not.A/Brand";v="8", "Chromium";v="147""#
+        );
+        assert_eq!(h[2].1, r#""macOS""#);
+        let h = client_hints(
+            "Mozilla/5.0 (Linux; Android 10; K) Chrome/140.0.0.0 Mobile Safari/537.36",
+        );
+        let h = h.unwrap();
+        assert_eq!((h[1].1.as_str(), h[2].1.as_str()), ("?1", r#""Android""#));
+        assert!(client_hints("Mozilla/5.0 (X11; Linux x86_64; rv:140.0) Firefox/140.0").is_none());
     }
 
     #[test]
@@ -583,6 +847,29 @@ mod tests {
         let hit = sniff_stream_url(html, &base()).unwrap();
         assert_eq!(hit.kind, StreamKind::Dash);
         assert_eq!(hit.url.as_str(), "https://example.com/live/stream.mpd");
+    }
+
+    #[test]
+    fn iframe_urls_resolves_filters_and_caps() {
+        let html = r#"<iframe src="about:blank" data-src="//player.example/e/1?a=1&amp;b=2"></iframe>
+            <IFRAME width=1 SRC='/local#t'></IFRAME><iframe src="/local"></iframe>
+            <iframe srcdoc="<p>x</p>"></iframe><iframe src="javascript:void(0)"></iframe>
+            <img src="/not-a-frame"><iframe src="https://third.example/"></iframe>"#;
+        let urls = |max| -> Vec<String> {
+            iframe_urls(html, &base(), max)
+                .iter()
+                .map(|u| u.to_string())
+                .collect()
+        };
+        assert_eq!(
+            urls(8),
+            [
+                "https://player.example/e/1?a=1&b=2",
+                "https://example.com/local",
+                "https://third.example/",
+            ]
+        );
+        assert_eq!(urls(1).len(), 1);
     }
 
     #[test]

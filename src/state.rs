@@ -64,7 +64,13 @@ impl AppState {
         let egress = Arc::new(egress);
         let jar = Arc::new(jar);
 
-        let fast_tier: Arc<dyn Tier> = Arc::new(FastPathTier::new(fast.clone()));
+        let metrics = Arc::new(Metrics::new());
+        let fast_tier: Arc<dyn Tier> = Arc::new(FastPathTier::new(
+            fast.clone(),
+            config.server.allow_private_targets,
+            blocklist.clone(),
+            metrics.clone(),
+        ));
         let browser_tier: Option<Arc<dyn Tier>> = browser
             .clone()
             .map(|b| Arc::new(BrowserSniffTier::new(b)) as Arc<dyn Tier>);
@@ -94,7 +100,7 @@ impl AppState {
             fast_tier,
             browser,
             browser_tier,
-            metrics: Arc::new(Metrics::new()),
+            metrics,
             blocklist,
             settings,
             #[cfg(feature = "flaresolverr")]

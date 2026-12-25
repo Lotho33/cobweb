@@ -209,7 +209,7 @@ async fn outbound_delegate_solves_then_browser_retry_wins() {
             headers: vec![("referer".into(), "https://vix.example/".into())],
         },
     ]);
-    let app = App::spawn(Some(engine), Some(fs.uri())).await;
+    let app = App::spawn(Some(engine.clone()), Some(fs.uri())).await;
 
     // fast path must escalate: serve a Cloudflare interstitial.
     Mock::given(method("GET"))
@@ -235,6 +235,7 @@ async fn outbound_delegate_solves_then_browser_retry_wins() {
 
     assert_eq!(status, 200, "body: {body}");
     assert_eq!(body["via_tier"], json!("flaresolverr"));
+    assert_eq!(engine.pauses(), 1, "our browser must be down meanwhile");
     assert!(body["stream_url"]
         .as_str()
         .unwrap()

@@ -39,6 +39,7 @@ pub struct MockEngine {
     nav_html: String,
     eval_result: serde_json::Value,
     acquired: Arc<AtomicUsize>,
+    pauses: Arc<AtomicUsize>,
 }
 
 impl Default for MockEngine {
@@ -50,6 +51,7 @@ impl Default for MockEngine {
             nav_html: "<html><body>mock</body></html>".into(),
             eval_result: serde_json::Value::Null,
             acquired: Arc::new(AtomicUsize::new(0)),
+            pauses: Arc::new(AtomicUsize::new(0)),
         }
     }
 }
@@ -102,6 +104,11 @@ impl MockEngine {
     pub fn acquired(&self) -> usize {
         self.acquired.load(Ordering::SeqCst)
     }
+
+    /// How many times the engine was paused (around a delegation).
+    pub fn pauses(&self) -> usize {
+        self.pauses.load(Ordering::SeqCst)
+    }
 }
 
 #[async_trait]
@@ -140,6 +147,11 @@ impl BrowserEngine for MockEngine {
     }
 
     async fn shutdown(&self) {}
+
+    async fn pause(&self, _wait: Duration) -> Option<EnginePause> {
+        self.pauses.fetch_add(1, Ordering::SeqCst);
+        Some(EnginePause::default())
+    }
 }
 
 struct MockContext {
