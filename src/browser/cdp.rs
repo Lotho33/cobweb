@@ -276,7 +276,13 @@ impl CdpClient {
 }
 
 /// Read one NUL-terminated message into `buf` (terminator stripped).
-/// `Ok(false)` on a clean EOF; an error on I/O failure or an oversize message.
+/// `Ok(false)` on a clean EOF; an error on I/O failure. A message over
+/// [`MAX_MESSAGE_BYTES`] is dropped whole and the next one is read: failing
+/// here would end the reader task, which fails *every* pending call of every
+/// context and makes `launched()` relaunch Chromium — one huge `Runtime.evaluate`
+/// reply (`'A'.repeat(70_000_000)` under `returnByValue`, or an uncapped
+/// `outerHTML`) would take the whole browser tier down. The caller that asked
+/// for it waits out its own timeout instead.
 async fn read_message<R: AsyncRead + Unpin>(
     rd: &mut BufReader<R>,
     buf: &mut Vec<u8>,
@@ -294,10 +300,28 @@ async fn read_message<R: AsyncRead + Unpin>(
         buf.extend_from_slice(&avail[..take]);
         rd.consume(take + usize::from(done));
         if buf.len() > MAX_MESSAGE_BYTES {
-            return Err(std::io::Error::new(
-                std::io::ErrorKind::InvalidData,
-                "cdp message over size cap",
-            ));
+            buf.clear();
+            // Resynchronise on the next NUL so the following read starts on a
+            // frame boundary (`done` already consumed this frame's terminator).
+            if !done {
+                loop {
+                    let (n, found_nul) = {
+                        let rest = rd.fill_buf().await?;
+                        if rest.is_empty() {
+                            return Ok(false);
+                        }
+                        match rest.iter().position(|&b| b == 0) {
+                            Some(i) => (i + 1, true),
+                            None => (rest.len(), false),
+                        }
+                    };
+                    rd.consume(n);
+                    if found_nul {
+                        break;
+                    }
+                }
+            }
+            continue;
         }
         if done {
             return Ok(true);
