@@ -297,6 +297,14 @@ impl Blocklist {
         };
         let view = BlocklistSourceView::from(&source);
         let mut state = self.state.lock().await;
+        // Re-check under this lock: the count above was taken before the fetch
+        // released the lock, so concurrent adds would otherwise all slip past
+        // the cap.
+        if state.sources.len() >= MAX_SOURCES {
+            return Err(CobwebError::Conflict(format!(
+                "at most {MAX_SOURCES} blocklist sources"
+            )));
+        }
         state.sources.push(source);
         self.recompute_and_persist(&mut state).await;
         Ok(view)
