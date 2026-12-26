@@ -35,6 +35,16 @@ impl FlaresolverrClient {
         })
     }
 
+    /// Whether anything answers HTTP at the endpoint (any status counts).
+    pub async fn reachable(&self) -> bool {
+        self.http
+            .get(&self.endpoint)
+            .timeout(Duration::from_secs(3))
+            .send()
+            .await
+            .is_ok()
+    }
+
     /// `request.get` the URL through the external FlareSolverr; hand back its
     /// cookies + userAgent so cobweb's jar can ride them.
     pub async fn solve(

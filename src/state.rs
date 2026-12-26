@@ -49,6 +49,10 @@ pub struct AppState {
     /// Tier-3b outbound FlareSolverr delegate. `Some` iff `[flaresolverr].endpoint` is set.
     #[cfg(feature = "flaresolverr")]
     pub flaresolverr: Option<Arc<crate::flaresolverr_client::FlaresolverrClient>>,
+    /// Held for the length of a delegation (one at a time), and remembers the
+    /// `domain|egress` keys the delegate recently failed on.
+    #[cfg(feature = "flaresolverr")]
+    pub delegate_failures: Arc<tokio::sync::Mutex<BoundedMap<String, Instant>>>,
     /// yt-dlp subprocess path. `Some` iff `[ytdlp].enabled` and the binary resolves.
     #[cfg(feature = "ytdlp")]
     pub ytdlp: Option<Arc<crate::ytdlp::Ytdlp>>,
@@ -110,6 +114,8 @@ impl AppState {
             static_misses: Arc::new(Mutex::new(BoundedMap::new(1024))),
             #[cfg(feature = "flaresolverr")]
             flaresolverr,
+            #[cfg(feature = "flaresolverr")]
+            delegate_failures: Arc::new(tokio::sync::Mutex::new(BoundedMap::new(256))),
             #[cfg(feature = "ytdlp")]
             ytdlp,
             started: Instant::now(),

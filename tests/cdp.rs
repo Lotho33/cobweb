@@ -552,11 +552,19 @@ async fn plain_403_is_forbidden_but_cf_mitigated_is_a_challenge() {
 
     let mut cx = engine.acquire(ctx_opts().await).await.expect("acquire");
     let trigger = Url::parse(&format!("{}/cf", upstream.uri())).unwrap();
+    let started = std::time::Instant::now();
+    let timeout = Duration::from_secs(12);
     let err = cx
-        .sniff(&trigger, &patterns, Duration::from_secs(8), None, None)
+        .sniff(&trigger, &patterns, timeout, None, None)
         .await
         .expect_err("a challenge page never fires the manifest");
     assert!(matches!(err, BrowserError::Challenge), "got {err:?}");
+    // The caller stops listening at its own timeout: tell it before that.
+    assert!(
+        started.elapsed() < timeout - Duration::from_millis(500),
+        "took {:?}",
+        started.elapsed()
+    );
     cx.close().await;
     engine.shutdown().await;
 }

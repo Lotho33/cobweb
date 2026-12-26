@@ -97,7 +97,8 @@ resolve(url, egress, mode) ─────────────────�
     ├─ landed on a Cloudflare challenge page ............... escalate → 3b/4
     └─ timeout, no match ................................. FAIL           │
                                                                          │
- 3b. FLARESOLVERR DELEGATE  (only if [flaresolverr].endpoint configured) │
+ 3b. FLARESOLVERR DELEGATE  (only if [flaresolverr].endpoint configured; │
+    /v1/resolve and /v1/sniff)                                           │
     forward the URL to the external FlareSolverr, take back its cookies, │
     merge into jar, retry tier 3 once .................... RESOLVED / → 4 │
                                                                          │
@@ -651,7 +652,11 @@ measured ~0.3 s on a desktop, against ~380 MB held while idle).
 
 Chromium and a FlareSolverr delegate never run together: `BrowserEngine::pause`
 takes every context permit and stops Chromium for the length of the
-delegation. `cobweb_tier_runs_total{tier,outcome}` on `/metrics` shows how
+delegation. The endpoint is probed first, so a stopped delegate costs nothing.
+A delegation runs in its own task: callers of `/v1/sniff` wait only as long as
+their own timeout, and the cookies must reach the jar for their next attempt.
+For the same reason the browser gives a challenge at most half the timeout
+(15 s max) to clear by itself. `cobweb_tier_runs_total{tier,outcome}` on `/metrics` shows how
 often each tier runs and how it ends, for `/v1/resolve` and `/v1/sniff`.
 
 ---

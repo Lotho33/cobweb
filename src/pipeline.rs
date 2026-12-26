@@ -796,18 +796,11 @@ async fn resolve_inner(state: &AppState, params: ResolveParams) -> Result<Resolv
 
     // Tier 3b — delegate an unsolved challenge to an external FlareSolverr, then
     // retry the browser tier once with the cookies it brought back.
-    #[cfg(feature = "flaresolverr")]
     if last_reason == EscalateReason::Challenge && params.mode != Mode::Fast {
-        if let Some(outcome) =
-            try_flaresolverr(state, &domain, &egress, &params, globset.as_ref()).await
-        {
-            state
-                .metrics
-                .tier_outcome(TierLabel::Flaresolverr, &outcome);
+        if let Some((outcome, fresh)) = delegate_and_retry(state, &ctx).await {
             match outcome {
                 TierOutcome::Resolved(stream) => {
-                    let fresh = state.jar.get_fresh(&domain, &egress).await;
-                    persist_success(state, &domain, &egress, fresh.as_ref(), &stream).await;
+                    persist_success(state, &domain, &egress, Some(&fresh), &stream).await;
                     return Ok(ResolveOutcome {
                         stream,
                         via_tier: ViaTier::Flaresolverr,
@@ -829,24 +822,90 @@ async fn resolve_inner(state: &AppState, params: ResolveParams) -> Result<Resolv
     )
 }
 
+/// How long the delegate leaves a `domain|egress` alone after failing on it:
+/// every attempt stops our Chromium and holds back all browser requests.
 #[cfg(feature = "flaresolverr")]
-async fn try_flaresolverr(
+const DELEGATE_RETRY_AFTER: Duration = Duration::from_secs(300);
+
+/// Tier 3b for a page the browser left on a challenge: get cookies from the
+/// delegate, then run the browser tier again with them. `None` when there is
+/// no delegate or it brought nothing back.
+#[cfg(feature = "flaresolverr")]
+async fn delegate_and_retry(
+    state: &AppState,
+    ctx: &ResolveCtx<'_>,
+) -> Option<(TierOutcome, JarEntry)> {
+    let browser_tier = state.browser_tier.as_ref()?;
+    state.flaresolverr.as_ref()?;
+
+    // A task of its own: a delegate needs longer than most callers wait, and a
+    // caller hanging up drops this future. The cookies must still reach the
+    // jar, where the caller's next attempt finds them.
+    let (st, domain, egress, url, timeout) = (
+        state.clone(),
+        ctx.registrable_domain.to_string(),
+        ctx.egress.clone(),
+        ctx.url.clone(),
+        ctx.timeout,
+    );
+    let fresh = tokio::spawn(async move { delegate(&st, &domain, &egress, &url, timeout).await })
+        .await
+        .ok()
+        .flatten()?;
+
+    let retry = ResolveCtx {
+        jar: Some(&fresh),
+        ..*ctx
+    };
+    let outcome = browser_tier.try_resolve(&retry).await;
+    state
+        .metrics
+        .tier_outcome(TierLabel::Flaresolverr, &outcome);
+    if matches!(outcome, TierOutcome::Escalate(EscalateReason::Challenge)) {
+        tracing::warn!("tier 3b: still challenged with the delegate's cookies");
+        state
+            .jar
+            .note_failure(ctx.registrable_domain, ctx.egress)
+            .await;
+        state.delegate_failures.lock().await.insert(
+            delegate_key(ctx.registrable_domain, ctx.egress),
+            std::time::Instant::now(),
+        );
+    }
+    Some((outcome, fresh))
+}
+
+#[cfg(not(feature = "flaresolverr"))]
+async fn delegate_and_retry(
+    _state: &AppState,
+    _ctx: &ResolveCtx<'_>,
+) -> Option<(TierOutcome, JarEntry)> {
+    None
+}
+
+#[cfg(feature = "flaresolverr")]
+fn delegate_key(domain: &str, egress: &crate::egress::Egress) -> String {
+    format!("{domain}|{}", egress.jar_key())
+}
+
+/// Have the delegate open `url` and merge what it earned into the jar.
+#[cfg(feature = "flaresolverr")]
+async fn delegate(
     state: &AppState,
     domain: &str,
     egress: &crate::egress::Egress,
-    params: &ResolveParams,
-    globset: &GlobSet,
-) -> Option<TierOutcome> {
+    url: &Url,
+    timeout: Duration,
+) -> Option<JarEntry> {
     let fs = state.flaresolverr.as_ref()?;
-    let browser_tier = state.browser_tier.as_ref()?;
 
     // The delegate's browser has no SSRF guard of its own. On a direct egress
     // its connect would go to whatever the name resolves to now, so vet it
     // here first (best effort: it narrows, not closes, a rebinding window —
     // keep FlareSolverr/Byparr off the host network, see README).
     if egress.proxy.is_none() {
-        let host = params.url.host_str().unwrap_or_default();
-        let port = params.url.port_or_known_default().unwrap_or(443);
+        let host = url.host_str().unwrap_or_default();
+        let port = url.port_or_known_default().unwrap_or(443);
         if let Err(e) = crate::ssrf::vetted_socket_addrs(
             host,
             port,
@@ -860,10 +919,37 @@ async fn try_flaresolverr(
         }
     }
 
+    // One delegation at a time. Whoever queued here for the same site takes
+    // the outcome of the one that just ran, good or bad.
+    let asked = chrono::Utc::now();
+    let key = delegate_key(domain, egress);
+    let mut failures = state.delegate_failures.lock().await;
+    if failures
+        .get(&key)
+        .is_some_and(|t| t.elapsed() < DELEGATE_RETRY_AFTER)
+    {
+        tracing::debug!(
+            domain,
+            "tier 3b: the delegate failed here recently, skipping"
+        );
+        return None;
+    }
+    if let Some(e) = state.jar.get_fresh(domain, egress).await {
+        if e.last_ok.is_some_and(|t| t > asked) {
+            return Some(e);
+        }
+    }
+
+    // Before stopping our own browser for nothing.
+    if !fs.reachable().await {
+        tracing::warn!("tier 3b: flaresolverr endpoint not reachable, not delegating");
+        return None;
+    }
+
     // One heavyweight browser at a time: ours is stopped, and can't restart,
     // while the delegate runs its own.
     let pause = match &state.browser {
-        Some(b) => match b.pause(params.timeout).await {
+        Some(b) => match b.pause(timeout).await {
             Some(p) => p,
             None => {
                 tracing::warn!("tier 3b: browser still busy, not delegating to flaresolverr");
@@ -872,14 +958,29 @@ async fn try_flaresolverr(
         },
         None => Default::default(),
     };
-    let solved = fs
-        .solve(&params.url, egress.proxy.as_ref(), params.timeout)
-        .await;
+    // Not the caller's timeout: a sniff's is sized for our own browser.
+    let limit = timeout.clamp(Duration::from_secs(45), Duration::from_secs(90));
+    let solved = tokio::time::timeout(
+        limit + Duration::from_secs(5),
+        fs.solve(url, egress.proxy.as_ref(), limit),
+    )
+    .await
+    .unwrap_or_else(|_| Err(CobwebError::Upstream("flaresolverr: no answer".into())))
+    .and_then(|s| {
+        // "ok" only means the page loaded.
+        if s.cookies.is_empty() || looks_like_cloudflare_challenge(200, &s.html, None) {
+            return Err(CobwebError::Upstream(
+                "flaresolverr: answered, but without clearing the challenge".into(),
+            ));
+        }
+        Ok(s)
+    });
     drop(pause);
     let sol = match solved {
         Ok(s) => s,
         Err(e) => {
             tracing::warn!(error = %e, "tier 3b: flaresolverr delegate failed");
+            failures.insert(key, std::time::Instant::now());
             return None;
         }
     };
@@ -902,22 +1003,7 @@ async fn try_flaresolverr(
         entry.ttl_hint_secs = secs;
     }
     let _ = state.jar.note_success(entry).await;
-
-    let fresh = state.jar.get_fresh(domain, egress).await;
-    let ctx = ResolveCtx {
-        url: &params.url,
-        registrable_domain: domain,
-        egress,
-        mode: params.mode,
-        url_pattern: globset,
-        timeout: params.timeout,
-        block_resources: params.block_resources,
-        block_trackers: params.block_trackers,
-        jar: fresh.as_ref(),
-        interact_js: None,
-        referer: None,
-    };
-    Some(browser_tier.try_resolve(&ctx).await)
+    state.jar.get_fresh(domain, egress).await
 }
 
 /// Turn the last escalation reason into the right error once every tier we have
@@ -1316,18 +1402,27 @@ async fn browser_sniff_inner(
         ctx.timeout = timeout.saturating_sub(started.elapsed());
     }
 
-    let outcome = tier.try_resolve(&ctx).await;
+    let mut outcome = tier.try_resolve(&ctx).await;
     state.metrics.tier_outcome(TierLabel::Browser, &outcome);
+    let mut seed = ctx.jar.cloned();
+    if matches!(outcome, TierOutcome::Escalate(EscalateReason::Challenge)) {
+        state.jar.note_failure(&domain, &egress).await;
+        state.metrics.challenge_hit();
+        ctx.timeout = timeout;
+        if let Some((retried, fresh)) = delegate_and_retry(state, &ctx).await {
+            outcome = retried;
+            seed = Some(fresh);
+        }
+    }
     match outcome {
         TierOutcome::Resolved(stream) => {
-            persist_success(state, &domain, &egress, ctx.jar, &stream).await;
+            persist_success(state, &domain, &egress, seed.as_ref(), &stream).await;
             Ok(SniffResult {
                 intercepted_url: stream.stream_url,
                 headers: stream.headers,
             })
         }
         TierOutcome::Escalate(EscalateReason::Challenge) => {
-            state.jar.note_failure(&domain, &egress).await;
             Err(CobwebError::NeedsManualSolve { domain })
         }
         TierOutcome::Escalate(_) => Err(CobwebError::NotResolved(format!(
