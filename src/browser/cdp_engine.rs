@@ -984,7 +984,9 @@ impl BrowserContext for CdpContext {
         //   * bail out with `Challenge` fast when it needs a human, so the
         //     caller can prompt a manual solve instead of just timing out.
         const PROBE_EVERY: Duration = Duration::from_millis(2500);
-        const CHALLENGE_SELF_SOLVE_GRACE: Duration = Duration::from_secs(15);
+        // Half the caller's time at most: with a short timeout, a fixed 15 s
+        // would outlast the caller and the bail-out above never happen.
+        let challenge_grace = (timeout / 2).min(Duration::from_secs(15));
         let mut next_probe = Instant::now() + Duration::from_secs(3);
         let mut challenge_since: Option<Instant> = None;
 
@@ -1036,10 +1038,10 @@ impl BrowserContext for CdpContext {
                             challenge_since = Some(Instant::now());
                             tracing::info!(
                                 "sniff: Cloudflare interstitial detected, giving the browser {}s to clear it",
-                                CHALLENGE_SELF_SOLVE_GRACE.as_secs()
+                                challenge_grace.as_secs()
                             );
                         }
-                        Some(t) if t.elapsed() >= CHALLENGE_SELF_SOLVE_GRACE => {
+                        Some(t) if t.elapsed() >= challenge_grace => {
                             tracing::info!(
                                 "sniff: interstitial still up after grace — needs a manual solve"
                             );
@@ -1902,7 +1904,9 @@ fn cookie_to_cdp(c: &Cookie) -> Value {
     if c.expires >= 0.0 {
         v["expires"] = json!(c.expires);
     }
-    if let Some(ss) = &c.same_site {
+    // Firefox reports a cookie with no SameSite as "None" (what a Byparr
+    // delegate hands back), and Chromium silently drops None without Secure.
+    if let Some(ss) = c.same_site.as_ref().filter(|s| c.secure || *s != "None") {
         v["sameSite"] = json!(ss);
     }
     v
@@ -1939,6 +1943,12 @@ fn cdp_to_cookie(v: &Value) -> Option<Cookie> {
 /// against a "Chrome/…" UA string, which is exactly the mismatch bot checks
 /// look for.
 fn ua_override_params(ua: &str, full_version: &str) -> Value {
+    // A UA a FlareSolverr delegate earned its cookies with may be Firefox's
+    // (Byparr runs Camoufox), which sends no client hints: without metadata
+    // Chromium sends none either.
+    if !ua.contains("Chrome/") {
+        return json!({ "userAgent": ua });
+    }
     let major = full_version.split('.').next().unwrap_or(full_version);
     let (arch, bitness) = match std::env::consts::ARCH {
         "aarch64" => ("arm", "64"),
@@ -2037,10 +2047,35 @@ mod tests {
     use url::Url;
 
     #[test]
+    fn same_site_none_is_kept_only_on_secure_cookies() {
+        let same_site = |ss: &str, secure| {
+            let mut c = crate::jar::Cookie::new("a", "b", "example.com");
+            c.same_site = Some(ss.into());
+            c.secure = secure;
+            super::cookie_to_cdp(&c)["sameSite"].clone()
+        };
+        assert!(same_site("None", false).is_null());
+        assert_eq!(same_site("None", true), "None");
+        assert_eq!(same_site("Lax", false), "Lax");
+    }
+
+    #[test]
+    fn only_a_chrome_ua_carries_client_hints() {
+        let hints =
+            |ua| super::ua_override_params(ua, "147.0.7727.55")["userAgentMetadata"].is_object();
+        assert!(hints(
+            "Mozilla/5.0 (X11; Linux x86_64) Chrome/147.0.0.0 Safari/537.36"
+        ));
+        assert!(!hints(
+            "Mozilla/5.0 (X11; Linux x86_64; rv:135.0) Gecko/20100101 Firefox/135.0"
+        ));
+    }
+
+    #[test]
     fn ua_ch_grease_matches_real_chrome() {
         // Header values captured from real desktop Chrome 120 and 131.
         let brands = |major: &str| {
-            let v = super::ua_override_params("UA", &format!("{major}.0.1.2"));
+            let v = super::ua_override_params("Chrome/x", &format!("{major}.0.1.2"));
             v["userAgentMetadata"]["brands"]
                 .as_array()
                 .unwrap()
@@ -2062,7 +2097,7 @@ mod tests {
             brands("131"),
             ["Google Chrome/131", "Chromium/131", "Not_A Brand/24"]
         );
-        let v = super::ua_override_params("UA", "131.0.1.2");
+        let v = super::ua_override_params("Chrome/x", "131.0.1.2");
         assert_eq!(
             v["userAgentMetadata"]["fullVersionList"][2]["version"],
             "24.0.0.0"

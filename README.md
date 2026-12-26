@@ -38,7 +38,11 @@ Requests go through tiers, cheapest first:
    no SSRF guard of its own: run it on an isolated container network, not
    the host's. cobweb stops its own Chromium while the delegate works, so
    the two never use memory at the same time; other browser requests queue
-   meanwhile.
+   meanwhile. It serves `/v1/resolve` and `/v1/sniff`, one page at a time, and
+   finishes even if the caller has stopped waiting: the cookies are saved, so
+   the next attempt can use them. After a failure a site is left alone for 5
+   minutes. It handles full-page challenges, not a Turnstile widget inside a
+   page that otherwise loads.
 
 If every tier fails on a challenge, cobweb returns a structured
 `needs_manual_solve` error — it has no interactive solve capability of its

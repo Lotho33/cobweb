@@ -247,3 +247,162 @@ async fn outbound_delegate_solves_then_browser_retry_wins() {
     let jar = std::fs::read_to_string(app.jar_dir.path().join(&files[0])).unwrap();
     assert!(jar.contains("from-flaresolverr"), "jar: {jar}");
 }
+
+/// An external FlareSolverr that answers with `body`, after `delay`.
+async fn flaresolverr(body: Value, delay: Duration) -> MockServer {
+    let fs = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(path("/v1"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .set_body_json(body)
+                .set_delay(delay),
+        )
+        .mount(&fs)
+        .await;
+    fs
+}
+
+fn solved() -> Value {
+    json!({
+        "status": "ok",
+        "message": "",
+        "solution": {
+            "url": "https://vix.example/",
+            "status": 200,
+            "response": "<html>ok</html>",
+            "userAgent": "Mozilla/5.0 FS",
+            "cookies": [{ "name": "cf_clearance", "value": "from-flaresolverr", "domain": "127.0.0.1", "path": "/" }]
+        }
+    })
+}
+
+/// Challenged on the first sniff only.
+fn challenged_once() -> MockEngine {
+    MockEngine::with_sniffs(vec![
+        SniffScript::Challenge,
+        SniffScript::Hit {
+            url: "https://cdn.vix.example/master.m3u8".into(),
+            headers: vec![],
+        },
+    ])
+}
+
+async fn posts(fs: &MockServer) -> usize {
+    let r = fs.received_requests().await.unwrap();
+    r.iter().filter(|r| r.method.as_str() == "POST").count()
+}
+
+impl App {
+    /// `/v1/sniff` with a pattern that goes straight to the browser.
+    async fn sniff(&self, client_timeout: Duration) -> Option<(u16, Value)> {
+        let r = self
+            .http
+            .post(format!("{}/v1/sniff", self.base))
+            .timeout(client_timeout)
+            .json(&json!({
+                "trigger_url": format!("{}/e", self.upstream.uri()),
+                "url_pattern": "*master*",
+                "timeout_ms": 20000
+            }))
+            .send()
+            .await
+            .ok()?;
+        Some((r.status().as_u16(), r.json().await.ok()?))
+    }
+
+    fn jar_text(&self) -> String {
+        self.jar_files()
+            .iter()
+            .map(|f| std::fs::read_to_string(self.jar_dir.path().join(f)).unwrap())
+            .collect()
+    }
+}
+
+const PATIENT: Duration = Duration::from_secs(30);
+
+#[tokio::test]
+async fn sniff_delegates_a_challenge_too() {
+    let fs = flaresolverr(solved(), Duration::ZERO).await;
+    let engine = challenged_once();
+    let app = App::spawn(Some(engine.clone()), Some(fs.uri())).await;
+
+    let (status, body) = app.sniff(PATIENT).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(
+        body["intercepted_url"],
+        json!("https://cdn.vix.example/master.m3u8")
+    );
+    assert_eq!((posts(&fs).await, engine.pauses()), (1, 1));
+    assert!(app.jar_text().contains("from-flaresolverr"));
+}
+
+#[tokio::test]
+async fn delegate_cookies_survive_a_caller_that_hangs_up() {
+    let fs = flaresolverr(solved(), Duration::from_millis(1500)).await;
+    let app = App::spawn(Some(challenged_once()), Some(fs.uri())).await;
+
+    assert!(app.sniff(Duration::from_millis(500)).await.is_none());
+    assert!(!app.jar_text().contains("from-flaresolverr"));
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while !app.jar_text().contains("from-flaresolverr") {
+            tokio::time::sleep(Duration::from_millis(50)).await;
+        }
+    })
+    .await
+    .expect("the delegation finishes without its caller");
+
+    let (status, body) = app.sniff(PATIENT).await.unwrap();
+    assert_eq!(status, 200, "{body}");
+    assert_eq!(posts(&fs).await, 1);
+}
+
+#[tokio::test]
+async fn a_stopped_delegate_leaves_our_browser_alone() {
+    // Nothing listens on port 1; a just-freed port could go to another test.
+    let endpoint = "http://127.0.0.1:1".to_string();
+    let engine = MockEngine::with_sniff(SniffScript::Challenge);
+    let app = App::spawn(Some(engine.clone()), Some(endpoint)).await;
+
+    let started = std::time::Instant::now();
+    let (status, body) = app.sniff(PATIENT).await.unwrap();
+    assert_eq!(status, 422, "{body}");
+    assert_eq!(engine.pauses(), 0);
+    assert!(started.elapsed() < Duration::from_secs(5));
+}
+
+#[tokio::test]
+async fn a_site_the_delegate_cannot_solve_is_not_retried_at_once() {
+    let mut no_cookies = solved();
+    no_cookies["solution"]["cookies"] = json!([]);
+    let mut still_up = solved();
+    still_up["solution"]["response"] = json!("<title>Just a moment...</title>");
+    let refused = json!({ "status": "error", "message": "could not solve" });
+
+    for answer in [refused, no_cookies, still_up] {
+        let fs = flaresolverr(answer.clone(), Duration::ZERO).await;
+        let engine = MockEngine::with_sniff(SniffScript::Challenge);
+        let app = App::spawn(Some(engine.clone()), Some(fs.uri())).await;
+        for _ in 0..2 {
+            let (status, body) = app.sniff(PATIENT).await.unwrap();
+            assert_eq!(status, 422, "{answer} -> {body}");
+        }
+        assert_eq!((posts(&fs).await, engine.pauses()), (1, 1), "{answer}");
+        assert_eq!(engine.acquired(), 2, "nothing to retry with: {answer}");
+    }
+}
+
+#[tokio::test]
+async fn concurrent_challenges_on_one_site_share_a_delegation() {
+    let fs = flaresolverr(solved(), Duration::from_millis(500)).await;
+    let hit = SniffScript::Hit {
+        url: "https://cdn.vix.example/master.m3u8".into(),
+        headers: vec![],
+    };
+    let engine = MockEngine::with_sniffs(vec![SniffScript::Challenge, SniffScript::Challenge, hit]);
+    let app = App::spawn(Some(engine), Some(fs.uri())).await;
+
+    let (a, b) = tokio::join!(app.sniff(PATIENT), app.sniff(PATIENT));
+    assert_eq!((a.unwrap().0, b.unwrap().0), (200, 200));
+    assert_eq!(posts(&fs).await, 1);
+}
